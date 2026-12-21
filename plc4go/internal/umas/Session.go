@@ -27,7 +27,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	apiModel "github.com/apache/plc4x/plc4go/pkg/api/model"
 	readWriteModel "github.com/apache/plc4x/plc4go/protocols/umas/readwrite/model"
+	"github.com/apache/plc4x/plc4go/spi/errors"
 )
 
 const (
@@ -41,6 +43,11 @@ const (
 	// arrayClassId is the value the first byte of a resolved custom type carries when the type is
 	// an array rather than a struct.
 	arrayClassId = uint8(0x04)
+)
+
+var (
+	errUnknownSymbol   = errors.New("the symbol is not in the symbol table")
+	errAmbiguousSymbol = errors.New("the symbol table holds more than one entry with this name")
 )
 
 // session is everything a connected UMAS session knows: what the PLC said about itself during the
@@ -83,6 +90,9 @@ type session struct {
 
 	// symbolTable maps the lower-cased symbol name to its dictionary entry.
 	symbolTable map[string]readWriteModel.UmasUnlocatedVariableReference
+	// ambiguousSymbols are the lower-cased names the symbol table holds more than once. They are
+	// kept out of symbolTable: nothing says which of the entries a caller means.
+	ambiguousSymbols map[string]struct{}
 	// dataTypeSizes is the allocated byte size the datatype dictionary reports for a type id.
 	dataTypeSizes map[uint16]uint16
 	// symbolSizes is the byte size derived from the symbol layout, see computeSymbolSizes.
@@ -102,6 +112,7 @@ func newSession(maxFrameSize uint16) *session {
 	s := &session{
 		maxFrameSize:             maxFrameSize,
 		symbolTable:              map[string]readWriteModel.UmasUnlocatedVariableReference{},
+		ambiguousSymbols:         map[string]struct{}{},
 		dataTypeSizes:            map[uint16]uint16{},
 		symbolSizes:              map[string]uint16{},
 		customTypeNames:          map[uint16]string{},
@@ -181,23 +192,40 @@ func (s *session) setProjectIdentity(hardwareId uint32, projectCrc uint32) {
 }
 
 // lookupSymbol finds the dictionary entry of a symbol. Names are matched case insensitively, the way
-// plc4j does by lower-casing both the table keys and the requested address.
-func (s *session) lookupSymbol(symbolicAddress string) (readWriteModel.UmasUnlocatedVariableReference, bool) {
+// plc4j does by lower-casing both the table keys and the requested address. It fails with
+// errUnknownSymbol or errAmbiguousSymbol.
+func (s *session) lookupSymbol(symbolicAddress string) (readWriteModel.UmasUnlocatedVariableReference, error) {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
-	symbol, ok := s.symbolTable[strings.ToLower(symbolicAddress)]
-	return symbol, ok
+	name := strings.ToLower(symbolicAddress)
+	if _, ambiguous := s.ambiguousSymbols[name]; ambiguous {
+		return nil, errAmbiguousSymbol
+	}
+	symbol, ok := s.symbolTable[name]
+	if !ok {
+		return nil, errUnknownSymbol
+	}
+	return symbol, nil
+}
+
+// lookupFailureCode is the response code a read or write reports for a symbol lookupSymbol couldn't
+// resolve.
+func lookupFailureCode(err error) apiModel.PlcResponseCode {
+	if errors.Is(err, errAmbiguousSymbol) {
+		return apiModel.PlcResponseCode_INVALID_ADDRESS
+	}
+	return apiModel.PlcResponseCode_NOT_FOUND
 }
 
 // hasSymbols says whether the data dictionary has been downloaded.
 func (s *session) hasSymbols() bool {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
-	return len(s.symbolTable) > 0
+	return len(s.symbolTable) > 0 || len(s.ambiguousSymbols) > 0
 }
 
 // symbols hands out the dictionary entries sorted by name, so a browse answers in a stable order
-// rather than in Go's randomized map order.
+// rather than in Go's randomized map order. Ambiguous names are left out.
 func (s *session) symbols() []readWriteModel.UmasUnlocatedVariableReference {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
@@ -297,29 +325,47 @@ func (s *session) customType(typeId uint16) (customTypeInfo, bool) {
 	}, true
 }
 
-// setSymbols replaces the symbol table and recomputes the derived symbol sizes.
-func (s *session) setSymbols(symbols []readWriteModel.UmasUnlocatedVariableReference) {
+// setSymbols replaces the symbol table and recomputes the derived symbol sizes. It returns the
+// lower-cased names the table holds more than once, sorted, which reads and writes refuse.
+func (s *session) setSymbols(symbols []readWriteModel.UmasUnlocatedVariableReference) []string {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.symbolTable = make(map[string]readWriteModel.UmasUnlocatedVariableReference, len(symbols))
+	s.ambiguousSymbols = map[string]struct{}{}
 	for _, symbol := range symbols {
-		s.symbolTable[strings.ToLower(symbol.GetValue())] = symbol
+		name := strings.ToLower(symbol.GetValue())
+		if _, seen := s.symbolTable[name]; seen {
+			s.ambiguousSymbols[name] = struct{}{}
+		}
+		s.symbolTable[name] = symbol
 	}
-	s.symbolSizes = computeSymbolSizes(s.symbolTable)
+	ambiguous := make([]string, 0, len(s.ambiguousSymbols))
+	for name := range s.ambiguousSymbols {
+		delete(s.symbolTable, name)
+		ambiguous = append(ambiguous, name)
+	}
+	sort.Strings(ambiguous)
+	s.symbolSizes = computeSymbolSizes(symbols)
+	for _, name := range ambiguous {
+		delete(s.symbolSizes, name)
+	}
+	return ambiguous
 }
 
 // computeSymbolSizes derives how many bytes each symbol occupies from the layout of the symbol
 // table: inside one memory block the symbols are laid out back to back, so the distance to the next
 // symbol's offset is the size of this one. The last symbol of every block has no successor and
-// therefore no derived size. Ported from plc4j's UmasConnection.computeSymbolSizes.
-func computeSymbolSizes(symbolTable map[string]readWriteModel.UmasUnlocatedVariableReference) map[string]uint16 {
+// therefore no derived size. Ported from plc4j's UmasConnection.computeSymbolSizes. Every entry
+// takes part, so the entries of an ambiguous name still bound the symbol in front of them.
+func computeSymbolSizes(symbols []readWriteModel.UmasUnlocatedVariableReference) map[string]uint16 {
 	type entry struct {
 		name   string
 		offset uint32
 	}
 	byBlock := map[uint16][]entry{}
-	for name, symbol := range symbolTable {
-		byBlock[symbol.GetBlock()] = append(byBlock[symbol.GetBlock()], entry{name: name, offset: symbol.GetOffset()})
+	for _, symbol := range symbols {
+		byBlock[symbol.GetBlock()] = append(byBlock[symbol.GetBlock()],
+			entry{name: strings.ToLower(symbol.GetValue()), offset: symbol.GetOffset()})
 	}
 	sizes := map[string]uint16{}
 	for _, entries := range byBlock {

@@ -264,6 +264,18 @@ func newConnectedConnection(t *testing.T) (*Connection, *stubCodec) {
 	return connection, codec
 }
 
+// newConnectedConnectionWithSymbols is newConnectedConnection with the PLC's symbol table replaced.
+func newConnectedConnectionWithSymbols(t *testing.T, symbols ...symbolRecord) (*Connection, *stubCodec) {
+	t.Helper()
+	connection, codec := newTestConnection(t, DefaultConfiguration())
+	connectResult := connect(t, connection)
+	fixture := defaultFixture()
+	fixture.symbols = symbols
+	runHandshake(t, codec, fixture)
+	requireConnected(t, connectResult)
+	return connection, codec
+}
+
 func TestConnection_ConnectRunsTheHandshakeAndDownloadsTheDictionary(t *testing.T) {
 	connection, _ := newConnectedConnection(t)
 
@@ -275,8 +287,8 @@ func TestConnection_ConnectRunsTheHandshakeAndDownloadsTheDictionary(t *testing.
 
 	// And the dictionary.
 	assert.True(t, connection.session.hasSymbols())
-	symbol, ok := connection.session.lookupSymbol("g_r32")
-	require.True(t, ok)
+	symbol, err := connection.session.lookupSymbol("g_r32")
+	require.NoError(t, err)
 	assert.Equal(t, typeIdReal, symbol.GetDataType())
 	assert.Equal(t, uint32(0x00001234), symbol.GetOffset())
 

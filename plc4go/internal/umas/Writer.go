@@ -85,13 +85,13 @@ func (m *Writer) Write(ctx context.Context, writeRequest apiModel.PlcWriteReques
 // writeSingleTag writes one symbol. A failure is reported as a response code for that one tag rather
 // than failing the whole request, the way plc4j's writeSingleTag does it.
 func (m *Writer) writeSingleTag(ctx context.Context, tagName string, tag PlcTag, value apiValues.PlcValue) apiModel.PlcResponseCode {
-	symbol, ok := m.session.lookupSymbol(tag.GetSymbolicAddress())
-	if !ok {
-		m.log.Warn().
+	symbol, err := m.session.lookupSymbol(tag.GetSymbolicAddress())
+	if err != nil {
+		m.log.Warn().Err(err).
 			Str("tagName", tagName).
 			Str("symbolicAddress", tag.GetSymbolicAddress()).
-			Msg("The symbol is not in the symbol table")
-		return apiModel.PlcResponseCode_NOT_FOUND
+			Msg("Can't resolve the symbol")
+		return lookupFailureCode(err)
 	}
 
 	data, err := encodeWriteValue(symbol.GetDataType(), value)

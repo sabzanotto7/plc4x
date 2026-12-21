@@ -106,13 +106,54 @@ func TestSession_SymbolsAreLookedUpCaseInsensitively(t *testing.T) {
 	})
 
 	for _, spelling := range []string{"G_R32", "g_r32", "g_R32"} {
-		symbol, ok := session.lookupSymbol(spelling)
-		require.True(t, ok, "%s should have been found", spelling)
+		symbol, err := session.lookupSymbol(spelling)
+		require.NoError(t, err, "%s should have been found", spelling)
 		assert.Equal(t, "G_R32", symbol.GetValue(), "the original spelling is what the dictionary said")
 	}
 
-	_, ok := session.lookupSymbol("g_other")
-	assert.False(t, ok)
+	_, err := session.lookupSymbol("g_other")
+	assert.ErrorIs(t, err, errUnknownSymbol)
+}
+
+// Names are looked up case insensitively, so two entries whose names differ only in case are as
+// ambiguous as two with the same spelling. Neither resolves, and the other symbols still do.
+func TestSession_ASymbolNameHeldTwiceResolvesToNothing(t *testing.T) {
+	session := newSession(defaultMaxFrameSize)
+	session.setSymbols([]readWriteModel.UmasUnlocatedVariableReference{
+		readWriteModel.NewUmasUnlocatedVariableReference(typeIdReal, 2, 0x100, 0, 0, "TankLevel"),
+		readWriteModel.NewUmasUnlocatedVariableReference(typeIdBool, 2, 0x108, 0, 0, "TANKLEVEL"),
+		readWriteModel.NewUmasUnlocatedVariableReference(typeIdBool, 2, 0x110, 0, 0, "PumpOn"),
+		readWriteModel.NewUmasUnlocatedVariableReference(typeIdInt, 2, 0x118, 0, 0, "tankLevel"),
+	})
+
+	_, err := session.lookupSymbol("tanklevel")
+	assert.ErrorIs(t, err, errAmbiguousSymbol)
+	symbol, err := session.lookupSymbol("PumpOn")
+	require.NoError(t, err)
+	assert.Equal(t, uint32(0x110), symbol.GetOffset())
+	_, err = session.lookupSymbol("Missing")
+	assert.ErrorIs(t, err, errUnknownSymbol)
+	assert.True(t, session.hasSymbols())
+
+	var names []string
+	for _, symbol := range session.symbols() {
+		names = append(names, symbol.GetValue())
+	}
+	assert.Equal(t, []string{"PumpOn"}, names)
+}
+
+// The entries of an ambiguous name still occupy memory, so they still bound the size derived for the
+// symbol in front of them.
+func TestComputeSymbolSizes_CountsBothEntriesOfAnAmbiguousName(t *testing.T) {
+	session := newSession(defaultMaxFrameSize)
+	session.setSymbols([]readWriteModel.UmasUnlocatedVariableReference{
+		readWriteModel.NewUmasUnlocatedVariableReference(typeIdString, 2, 0x100, 0, 0, "first"),
+		readWriteModel.NewUmasUnlocatedVariableReference(typeIdString, 2, 0x110, 0, 0, "twice"),
+		readWriteModel.NewUmasUnlocatedVariableReference(typeIdString, 2, 0x120, 0, 0, "twice"),
+		readWriteModel.NewUmasUnlocatedVariableReference(typeIdString, 2, 0x130, 0, 0, "last"),
+	})
+
+	assert.Equal(t, map[string]uint16{"first": 0x10}, session.symbolSizes)
 }
 
 func TestSession_SymbolsAreHandedOutInAStableOrder(t *testing.T) {

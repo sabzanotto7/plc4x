@@ -259,3 +259,24 @@ func TestValueHandler_KeepsTheValueWhenTheTagHasNoType(t *testing.T) {
 	_, err = handler.NewPlcValue(tag, struct{ Nope bool }{})
 	assert.Error(t, err, "a value with no plc4x shape has to be refused, not guessed at")
 }
+
+// A write to a name the symbol table holds twice could land in the other variable, so it is refused
+// before anything goes to the PLC.
+func TestWriter_RefusesASymbolNameTheDictionaryHoldsTwice(t *testing.T) {
+	connection, codec := newConnectedConnectionWithSymbols(t, ambiguousTankLevel("tanklevel")...)
+
+	results := writeTag(t, connection, "level", "TankLevel", true)
+	var response apiModel.PlcWriteResponse
+	select {
+	case request := <-codec.requests:
+		t.Error("the write went to the PLC")
+		codec.answerWith(t, request, readWriteModel.NewUmasPDUWriteVariableResponse(0, nil))
+		response = awaitWriteResponse(t, results)
+	case result := <-results:
+		require.NoError(t, result.GetErr())
+		response = result.GetResponse()
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write neither completed nor reached the PLC")
+	}
+	assert.Equal(t, apiModel.PlcResponseCode_INVALID_ADDRESS, response.GetResponseCode("level"))
+}

@@ -275,3 +275,14 @@ func TestDataTypeName(t *testing.T) {
 	// A type id nothing knows about is reported as exactly that, not as some plausible type.
 	assert.Equal(t, "UNKNOWN(999)", connection.dataTypeName(999))
 }
+
+// A name the symbol table holds twice can't be read or written, so a browse doesn't offer it.
+func TestBrowser_LeavesOutASymbolNameTheDictionaryHoldsTwice(t *testing.T) {
+	connection, _ := newConnectedConnectionWithSymbols(t, ambiguousTankLevel("TankLevel")...)
+
+	response := browse(t, connection, map[string]string{"all": "*"})
+	assert.Equal(t, apiModel.PlcResponseCode_OK, response.GetResponseCode("all"))
+	items := itemsByName(response.GetQueryResults("all"))
+	assert.Contains(t, items, "PumpOn")
+	assert.NotContains(t, items, "TankLevel")
+}

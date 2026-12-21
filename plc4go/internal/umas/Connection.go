@@ -549,7 +549,10 @@ func (c *Connection) loadDataDictionary(ctx context.Context) error {
 	if err != nil {
 		return errors.Wrap(err, "error downloading the symbol table")
 	}
-	c.session.setSymbols(symbols)
+	if ambiguous := c.session.setSymbols(symbols); len(ambiguous) > 0 {
+		c.log.Warn().Strs("symbols", ambiguous).
+			Msg("The symbol table names these symbols more than once, reads and writes of them are refused")
+	}
 	c.log.Info().Int("symbols", len(symbols)).Msg("Loaded the UMAS data dictionary")
 	return nil
 }

@@ -275,3 +275,47 @@ func TestReader_WithoutADictionaryNothingResolves(t *testing.T) {
 	response := awaitReadResponse(t, readTags(t, connection, map[string]string{"real": "g_r32"}))
 	assert.Equal(t, apiModel.PlcResponseCode_NOT_FOUND, response.GetResponseCode("real"))
 }
+
+// ambiguousTankLevel is a symbol table which names TankLevel twice, once in another spelling. Names
+// are looked up case insensitively, so either entry could be meant.
+func ambiguousTankLevel(duplicate string) []symbolRecord {
+	return []symbolRecord{
+		{name: "TankLevel", dataType: typeIdReal, block: 2, offset: 0x0100},
+		{name: duplicate, dataType: typeIdBool, block: 2, offset: 0x0108},
+		{name: "PumpOn", dataType: typeIdBool, block: 2, offset: 0x0110},
+	}
+}
+
+// Reading either entry of a name the symbol table holds twice would report one variable's memory as
+// the other's value, so the read is refused before anything goes to the PLC.
+func TestReader_RefusesASymbolNameTheDictionaryHoldsTwice(t *testing.T) {
+	for _, duplicate := range []string{"TankLevel", "TANKLEVEL"} {
+		t.Run(duplicate, func(t *testing.T) {
+			connection, codec := newConnectedConnectionWithSymbols(t, ambiguousTankLevel(duplicate)...)
+
+			results := readTags(t, connection, map[string]string{"level": "TankLevel"})
+			var response apiModel.PlcReadResponse
+			select {
+			case request := <-codec.requests:
+				t.Error("the read went to the PLC")
+				// Answer it the way the PLC would for the BOOL entry.
+				codec.answerWith(t, request, readWriteModel.NewUmasPDUReadVariableResponse(0, []byte{0x01}))
+				response = awaitReadResponse(t, results)
+			case result := <-results:
+				require.NoError(t, result.GetErr())
+				response = result.GetResponse()
+			case <-time.After(5 * time.Second):
+				t.Fatal("the read neither completed nor reached the PLC")
+			}
+			assert.Equal(t, apiModel.PlcResponseCode_INVALID_ADDRESS, response.GetResponseCode("level"))
+			assert.Nil(t, response.GetValue("level"))
+
+			// The rest of the table is unaffected.
+			results = readTags(t, connection, map[string]string{"pump": "PumpOn"})
+			codec.answerWith(t, codec.nextRequest(t), readWriteModel.NewUmasPDUReadVariableResponse(0, []byte{0x01}))
+			response = awaitReadResponse(t, results)
+			assert.Equal(t, apiModel.PlcResponseCode_OK, response.GetResponseCode("pump"))
+			assert.Equal(t, spiValues.NewPlcBOOL(true), response.GetValue("pump"))
+		})
+	}
+}

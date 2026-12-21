@@ -107,13 +107,13 @@ func (m *Reader) Read(ctx context.Context, readRequest apiModel.PlcReadRequest) 
 // readSingleTag reads one symbol. A failure is reported as a response code for that one tag rather
 // than failing the whole request, the way plc4j's readSingleTag does it.
 func (m *Reader) readSingleTag(ctx context.Context, tagName string, tag PlcTag) (apiModel.PlcResponseCode, apiValues.PlcValue) {
-	symbol, ok := m.session.lookupSymbol(tag.GetSymbolicAddress())
-	if !ok {
-		m.log.Warn().
+	symbol, err := m.session.lookupSymbol(tag.GetSymbolicAddress())
+	if err != nil {
+		m.log.Warn().Err(err).
 			Str("tagName", tagName).
 			Str("symbolicAddress", tag.GetSymbolicAddress()).
-			Msg("The symbol is not in the symbol table")
-		return apiModel.PlcResponseCode_NOT_FOUND, nil
+			Msg("Can't resolve the symbol")
+		return lookupFailureCode(err), nil
 	}
 
 	reference, err := m.buildReadReference(symbol)

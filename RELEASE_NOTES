@@ -53,6 +53,11 @@ Incompatible changes
 Bug Fixes
 ---------
 
+- The plc4go UMAS driver refuses to read or write a symbol name
+  that its symbol table holds more than once (names compare
+  case insensitively). Before, it used whichever entry came
+  last, so a read could return another variable's value.
+
 - plc4j ADS: a value whose type is named after another one - an
   enum, an alias (T_MaxString, HRESULT, a struct alias), a
   subrange, a POINTER TO - was taken for a struct and read as an

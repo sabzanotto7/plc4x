@@ -152,6 +152,11 @@ The following data types are supported
 
 == Notes and Tips
 
+The Go driver refuses a name that the PLC's symbol table holds more than once, compared case
+insensitively the way it looks names up: a read or write of it answers `INVALID_ADDRESS` without
+contacting the PLC, and a browse leaves it out. The Java driver uses the last entry instead, and
+Plc4Py, which matches names case sensitively, uses the last entry of the same spelling.
+
 The Go driver's generated `DataItem` parser has no case for `DATE`, `TIME_OF_DAY` (`TOD`) or
 `DATE_AND_TIME` - by itself it would fall through to "unsupported type" for those three.
 The driver works around that gap: `decodeReadResponse` and `encodeWriteValue` in
