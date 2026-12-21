@@ -128,7 +128,7 @@ func (m *Reader) decodeReadResponse(tagName string, tag PlcTag, response readWri
 			Str("tagName", tagName).
 			Str("endCode", formatEndCode(endCode)).
 			Msg("SLMP device answered the read with an error end code")
-		return apiModel.PlcResponseCode_REMOTE_ERROR, nil
+		return responseCodeOfEndCode(endCode), nil
 	}
 	value, err := tag.GetDataType().Decode(response.GetResponseData(), tag.GetQuantity())
 	if err != nil {

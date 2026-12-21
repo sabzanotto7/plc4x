@@ -212,7 +212,8 @@ func TestConnection_ReadDecodesTheResponse(t *testing.T) {
 
 // TestConnection_ReadMapsAnErrorEndCode is the error mapping plc4j's SlmpResponseMapper does: every
 // non-zero end code is a REMOTE_ERROR and no value comes back, because on an abnormal completion the
-// payload is error information rather than device data.
+// payload is error information rather than device data. C056H is the one exception, see
+// TestConnection_ReadMapsTheEndCodeForARangePastTheLastAddress.
 func TestConnection_ReadMapsAnErrorEndCode(t *testing.T) {
 	for _, endCode := range []uint16{0x0055, 0xC059, 0xC050, 0xFFFF} {
 		t.Run(formatEndCode(endCode), func(t *testing.T) {
@@ -222,6 +223,15 @@ func TestConnection_ReadMapsAnErrorEndCode(t *testing.T) {
 			assert.Nil(t, response.GetValue("hurz"))
 		})
 	}
+}
+
+// TestConnection_ReadMapsTheEndCodeForARangePastTheLastAddress is C056H, which says the range the
+// tag asks for runs past the device's last address. That is a fault of the address, not of the
+// device, and OUT_OF_RANGE is the code for an address beyond the device's extent.
+func TestConnection_ReadMapsTheEndCodeForARangePastTheLastAddress(t *testing.T) {
+	response, _ := readTag(t, "D999[0..3]:WORD", 0xC056, []byte{0x00, 0xFF, 0xFF, 0x03, 0x00, 0x01, 0x04, 0x00, 0x00})
+	assert.Equal(t, apiModel.PlcResponseCode_OUT_OF_RANGE, response.GetResponseCode("hurz"))
+	assert.Nil(t, response.GetValue("hurz"))
 }
 
 // TestConnection_ReadMapsAShortPayload is the other half of the mapping: a normal completion whose
@@ -401,6 +411,12 @@ func TestConnection_WriteEncodesTheValue(t *testing.T) {
 func TestConnection_WriteMapsAnErrorEndCode(t *testing.T) {
 	response, _ := writeTag(t, "D350", uint16(1), 0xC059, []byte{0x00, 0xFF})
 	assert.Equal(t, apiModel.PlcResponseCode_REMOTE_ERROR, response.GetResponseCode("hurz"))
+}
+
+// TestConnection_WriteMapsTheEndCodeForARangePastTheLastAddress is the write side of C056H.
+func TestConnection_WriteMapsTheEndCodeForARangePastTheLastAddress(t *testing.T) {
+	response, _ := writeTag(t, "D999", uint16(1), 0xC056, []byte{0x00, 0xFF, 0xFF, 0x03, 0x00, 0x01, 0x14, 0x00, 0x00})
+	assert.Equal(t, apiModel.PlcResponseCode_OUT_OF_RANGE, response.GetResponseCode("hurz"))
 }
 
 // TestConnection_WriteRefusesASuccessFrameWithAPayload is plc4j's mis-attribution guard: a Batch

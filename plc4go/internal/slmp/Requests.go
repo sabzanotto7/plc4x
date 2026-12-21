@@ -25,6 +25,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	apiModel "github.com/apache/plc4x/plc4go/pkg/api/model"
 	readWriteModel "github.com/apache/plc4x/plc4go/protocols/slmp/readwrite/model"
 	"github.com/apache/plc4x/plc4go/spi"
 	"github.com/apache/plc4x/plc4go/spi/errors"
@@ -42,12 +43,26 @@ const (
 	// endCodeNormalCompletion is the end code of a response that completed normally; every other
 	// value is an error whose meaning is in SH-080008's error-code list.
 	endCodeNormalCompletion = uint16(0x0000)
+	// endCodeBeyondLastAddress (C056H) says the requested range runs past the device's last address.
+	endCodeBeyondLastAddress = uint16(0xC056)
 )
 
 // formatEndCode spells an end code the way the SLMP manual spells it, so a log line can be looked up
 // in the manual's error-code list without converting anything by hand.
 func formatEndCode(endCode uint16) string {
 	return fmt.Sprintf("0x%04X", endCode)
+}
+
+// responseCodeOfEndCode maps an abnormal end code onto the response code the caller sees. The SLMP
+// reference manual (SH-080956) leaves the meaning of end codes to each device's manual. Those for
+// the MELSEC iQ-F (JY997D56001), the MELSEC-Q CPUs and the C Controller agree on C056H: the read or
+// write runs past the device's last address. The API defines OUT_OF_RANGE for an address beyond
+// the device's extent. Every other end code is REMOTE_ERROR, which plc4j reports for all of them.
+func responseCodeOfEndCode(endCode uint16) apiModel.PlcResponseCode {
+	if endCode == endCodeBeyondLastAddress {
+		return apiModel.PlcResponseCode_OUT_OF_RANGE
+	}
+	return apiModel.PlcResponseCode_REMOTE_ERROR
 }
 
 // acceptsAnyResponseFrame is the only correlation a 3E frame allows: it carries no transaction or

@@ -127,7 +127,7 @@ func (m *Writer) decodeWriteResponse(tagName string, response readWriteModel.Slm
 			Str("tagName", tagName).
 			Str("endCode", formatEndCode(endCode)).
 			Msg("SLMP device answered the write with an error end code")
-		return apiModel.PlcResponseCode_REMOTE_ERROR
+		return responseCodeOfEndCode(endCode)
 	}
 	if payloadLength := len(response.GetResponseData()); payloadLength > 0 {
 		// SH-080008: a Batch Write success response carries no data. A payload here is the signature

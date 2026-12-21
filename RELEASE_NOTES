@@ -53,6 +53,11 @@ Incompatible changes
 Bug Fixes
 ---------
 
+- plc4go SLMP: a read or write the device refuses with end code
+  C056H (the range runs past the last address) fails with
+  OUT_OF_RANGE instead of REMOTE_ERROR. Other end codes are
+  still REMOTE_ERROR.
+
 - plc4j ADS: a value whose type is named after another one - an
   enum, an alias (T_MaxString, HRESULT, a struct alias), a
   subrange, a POINTER TO - was taken for a struct and read as an
