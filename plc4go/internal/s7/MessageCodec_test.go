@@ -20,12 +20,14 @@
 package s7
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	readWriteModel "github.com/apache/plc4x/plc4go/protocols/s7/readwrite/model"
@@ -67,4 +69,33 @@ func TestReceiveWaitsForTheRestOfASplitFrame(t *testing.T) {
 	wire, err := reply.(readWriteModel.TPKTPacket).Serialize()
 	require.NoError(t, err)
 	require.Equal(t, frame, wire)
+}
+
+func TestReceiveDropsAnS7MessageWhoseHeaderLengthsDisagreeWithTheFrame(t *testing.T) {
+	// A Read Var ACK_DATA with one word. Its 12-byte S7 header declares two
+	// parameter bytes and six data bytes, which is what the COTP data TPDU carries.
+	readReply := []byte{0x03, 0x00, 0x00, 0x1b, 0x02, 0xf0, 0x80,
+		0x32, 0x03, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x02, 0x00, 0x06, 0x00, 0x00,
+		0x04, 0x01, 0xff, 0x04, 0x00, 0x10, 0x12, 0x34}
+	// A UserData push has the 10-byte header without error class and code.
+	alarmPush := alarmPushPacket(t, readWriteModel.NewDateAndTime(24, 8, 19, 10, 30, 45, 123, 2))
+	for name, valid := range map[string][]byte{"read reply": readReply, "alarm push": alarmPush} {
+		for _, change := range []int8{-1, 1} {
+			// The low byte of the declared data length.
+			damaged := bytes.Clone(valid)
+			damaged[16] = byte(int8(damaged[16]) + change)
+			codec, transportInstance := newTestCodec(t)
+
+			transportInstance.FillReadBuffer(damaged)
+			message, err := codec.Receive(t.Context())
+			assert.NoError(t, err, "%s: a malformed S7 message must not fail the codec", name)
+			assert.Nil(t, message, "%s: data length changed by %d", name, change)
+			assert.True(t, transportInstance.IsConnected())
+
+			transportInstance.FillReadBuffer(valid)
+			message, err = codec.Receive(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, message, "%s: the next frame must still parse", name)
+		}
+	}
 }

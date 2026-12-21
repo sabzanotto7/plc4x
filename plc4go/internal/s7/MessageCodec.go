@@ -21,6 +21,7 @@ package s7
 
 import (
 	"context"
+	"encoding/binary"
 	"sync"
 
 	"github.com/rs/zerolog"
@@ -187,6 +188,12 @@ func (m *MessageCodec) Receive(ctx context.Context) (spi.Message, error) {
 			// TODO: Possibly clean up ...
 			return nil, nil
 		}
+		if cotpPacketData, ok := tpktPacket.GetPayload().(model.COTPPacketData); ok && cotpPacketData.GetPayload() != nil {
+			if err := checkS7MessageLength(data); err != nil {
+				m.log.Warn().Err(err).Msg("dropping malformed S7 message")
+				return nil, nil
+			}
+		}
 		return tpktPacket, nil
 	} else if err != nil {
 		m.log.Warn().Err(err).Msg("Got error reading")
@@ -194,4 +201,33 @@ func (m *MessageCodec) Receive(ctx context.Context) (spi.Message, error) {
 	}
 	// TODO: maybe we return here a not enough error error
 	return nil, nil
+}
+
+// checkS7MessageLength compares the parameter and data lengths an S7 header declares with the
+// bytes the COTP data TPDU in frame carries after it. The generated parser reads both lengths
+// but delimits the parameter and the data by their own contents, so without this check a header
+// that disagrees with the frame decodes as if it were consistent.
+func checkS7MessageLength(frame []byte) error {
+	// TPKT header, then the COTP length indicator, which counts the COTP header bytes after it.
+	if len(frame) < 5 {
+		return errors.Errorf("frame of %d bytes has no COTP header", len(frame))
+	}
+	start := 5 + int(frame[4])
+	headerSize := 10
+	if len(frame) > start+1 {
+		// Ack and Ack-Data messages carry an error class and an error code after the lengths.
+		if messageType := frame[start+1]; messageType == 0x02 || messageType == 0x03 {
+			headerSize = 12
+		}
+	}
+	if len(frame) < start+headerSize {
+		return errors.Errorf("%d bytes after the COTP header cannot hold an S7 header", len(frame)-start)
+	}
+	parameterLength := int(binary.BigEndian.Uint16(frame[start+6:]))
+	dataLength := int(binary.BigEndian.Uint16(frame[start+8:]))
+	if declared, carried := headerSize+parameterLength+dataLength, len(frame)-start; declared != carried {
+		return errors.Errorf("S7 header declares %d parameter and %d data bytes, a message of %d bytes, but the frame carries %d",
+			parameterLength, dataLength, declared, carried)
+	}
+	return nil
 }

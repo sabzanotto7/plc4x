@@ -69,6 +69,10 @@ Bug Fixes
   waited for its timeout. The driver now keeps reading until
   the whole frame is buffered.
 - The plc4go S7 driver rejects read items whose byte count differs from the requested size.
+- plc4go S7: a message whose S7 header declared more or fewer
+  parameter and data bytes than its frame carried was decoded as
+  if the header were right. The driver now drops it like any
+  other malformed frame, and the request waits for its timeout.
 
 - plc4go ADS: a connection string option the driver does not
   read was dropped without a word, so a misspelt one looked
