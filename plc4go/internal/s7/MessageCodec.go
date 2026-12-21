@@ -42,6 +42,10 @@ type MessageCodec struct {
 	unsolicitedUserData  chan model.S7MessageUserData `ignore:"true"`
 	unsolicitedCloseOnce sync.Once                    `ignore:"true"`
 
+	// maxFrameSize is the longest TPKT frame the peer may send: one TPDU of the size the
+	// connection proposes, which the PLC can lower but not raise (ISO 8073).
+	maxFrameSize uint32
+
 	passLogToModel bool
 	log            zerolog.Logger
 }
@@ -50,11 +54,12 @@ var (
 	_ spi.TransportInstanceExposer = (*MessageCodec)(nil)
 )
 
-func NewMessageCodec(transportInstance transports.TransportInstance, _options ...options.WithOption) *MessageCodec {
+func NewMessageCodec(transportInstance transports.TransportInstance, tpduSize model.COTPTpduSize, _options ...options.WithOption) *MessageCodec {
 	passLoggerToModel, _ := options.ExtractPassLoggerToModel(_options...)
 	extractCustomLogger := options.ExtractCustomLoggerOrDefaultToGlobal(_options...)
 	codec := &MessageCodec{
 		unsolicitedUserData: make(chan model.S7MessageUserData, 100),
+		maxFrameSize:        4 + maxTpduSize(tpduSize),
 		passLogToModel:      passLoggerToModel,
 		log:                 extractCustomLogger,
 	}
@@ -166,6 +171,11 @@ func (m *MessageCodec) Receive(ctx context.Context) (spi.Message, error) {
 			return nil, transports.NewTransportError(transports.TransportErrorFatal,
 				errors.Errorf("invalid TPKT packet length %d (minimum 4)", packetSize))
 		}
+		// Refuse an oversized frame at its header instead of waiting for a body nobody may send.
+		if packetSize > m.maxFrameSize {
+			return nil, transports.NewTransportError(transports.TransportErrorFatal,
+				errors.Errorf("TPKT packet length %d exceeds the %d bytes of one TPDU the connection allows", packetSize, m.maxFrameSize))
+		}
 		if num < packetSize {
 			// TCP may deliver a frame in pieces. Wait for the rest here: the fill above stops
 			// at the header, so a later call would find the header buffered and never read on.
@@ -194,4 +204,13 @@ func (m *MessageCodec) Receive(ctx context.Context) (spi.Message, error) {
 	}
 	// TODO: maybe we return here a not enough error error
 	return nil, nil
+}
+
+// maxTpduSize is the size of the TPDUs the connection proposes. A pdu-size above the largest TPDU
+// size yields no size code; no TPDU is longer than that largest size (8192 bytes) either.
+func maxTpduSize(tpduSize model.COTPTpduSize) uint32 {
+	if size := tpduSize.SizeInBytes(); size > 0 {
+		return uint32(size)
+	}
+	return uint32(model.COTPTpduSize_SIZE_8192.SizeInBytes())
 }

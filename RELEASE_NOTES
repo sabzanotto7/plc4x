@@ -69,6 +69,10 @@ Bug Fixes
   waited for its timeout. The driver now keeps reading until
   the whole frame is buffered.
 - The plc4go S7 driver rejects read items whose byte count differs from the requested size.
+- plc4go S7: a TPKT header that announced a frame longer than
+  the TPDU size the connection proposed made the driver wait for
+  a body that might never come. Such a frame now ends the
+  connection as soon as its header is read.
 
 - plc4go ADS: a connection string option the driver does not
   read was dropped without a word, so a misspelt one looked

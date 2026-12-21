@@ -55,7 +55,7 @@ func newTestCodec(t *testing.T) (*MessageCodec, *test.TransportInstance) {
 		assert.NoError(t, testTransportInstance.Close())
 	})
 
-	return NewMessageCodec(testTransportInstance, _options...), testTransportInstance
+	return NewMessageCodec(testTransportInstance, readWriteModel.COTPTpduSize_SIZE_1024, _options...), testTransportInstance
 }
 
 // alarmPushPacket wraps an ALARM_S push carrying timeStamp into a complete TPKT

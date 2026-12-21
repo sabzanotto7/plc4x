@@ -52,6 +52,10 @@ func (d *MessageCodec) SerializeWithWriteBuffer(ctx context.Context, writeBuffer
 		return err
 	}
 
+	if err := writeBuffer.WriteUint32("maxFrameSize", 32, d.maxFrameSize); err != nil {
+		return err
+	}
+
 	if err := writeBuffer.WriteBit("passLogToModel", d.passLogToModel); err != nil {
 		return err
 	}
