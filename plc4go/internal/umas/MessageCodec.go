@@ -48,6 +48,17 @@ const (
 	mbapMinimumLength = uint32(2)
 	// modbusProtocolIdentifier is the constant the mspec pins on the protocol identifier field.
 	modbusProtocolIdentifier = uint16(0x0000)
+
+	// umasFunctionCodeOffset and umasFunctionKeyOffset locate the Modbus function code and the UMAS
+	// function key in a frame: after the 7 byte MBAP header, and after the function code and the
+	// pairing key.
+	umasFunctionCodeOffset = 7
+	umasFunctionKeyOffset  = 9
+	umasFunctionCode       = byte(0x5A)
+	// umasSuccessFunctionKey and umasErrorFunctionKey are the only function keys a UMAS response
+	// carries.
+	umasSuccessFunctionKey = byte(0xFE)
+	umasErrorFunctionKey   = byte(0xFD)
 )
 
 // MessageCodec frames the UMAS wire format, which is UMAS tunneled inside Modbus/TCP: a 7 byte MBAP
@@ -171,6 +182,15 @@ func (m *MessageCodec) Receive(ctx context.Context) (spi.Message, error) {
 		m.log.Debug().Err(err).Msg("Error reading")
 		return nil, nil
 	}
+	if lacksUmasResponseKey(data) {
+		// The parser would read such a frame as one of the request types, or fail on it. It is
+		// dropped before the request's function key is consumed, so the real response can still use
+		// it.
+		m.log.Warn().
+			Stringer("data", utils.Base64Stringer(data)).
+			Msg("Discarding a UMAS frame which is not a response")
+		return nil, nil
+	}
 	// The transaction identifier is the first field of the header, big endian, and it is what ties
 	// the response to the function key of its request.
 	requestFunctionKey := m.functionKeys.consumeFunctionKey(binary.BigEndian.Uint16(data[0:2]))
@@ -186,6 +206,20 @@ func (m *MessageCodec) Receive(ctx context.Context) (spi.Message, error) {
 		return nil, nil
 	}
 	return adu, nil
+}
+
+// lacksUmasResponseKey says whether a UMAS frame (function code 5A) is without the function key FE or
+// FD that every UMAS response carries. A client only receives responses. Frames with another
+// function code, a Modbus exception among them, are left to the parser.
+func lacksUmasResponseKey(frame []byte) bool {
+	if len(frame) <= umasFunctionCodeOffset || frame[umasFunctionCodeOffset] != umasFunctionCode {
+		return false
+	}
+	if len(frame) <= umasFunctionKeyOffset {
+		return true
+	}
+	key := frame[umasFunctionKeyOffset]
+	return key != umasSuccessFunctionKey && key != umasErrorFunctionKey
 }
 
 // needsMoreBytes says whether the buffer doesn't hold a complete frame yet: either the length field

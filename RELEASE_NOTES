@@ -53,6 +53,11 @@ Incompatible changes
 Bug Fixes
 ---------
 
+- The plc4go UMAS driver drops a reply frame that does not carry
+  the UMAS response function key 0xFE or 0xFD. Such a frame was
+  parsed as a request, and a truncated write request panicked
+  the parser, which closed the TCP connection.
+
 - plc4j ADS: a value whose type is named after another one - an
   enum, an alias (T_MaxString, HRESULT, a struct alias), a
   subrange, a POINTER TO - was taken for a struct and read as an

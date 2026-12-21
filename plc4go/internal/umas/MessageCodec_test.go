@@ -178,6 +178,76 @@ func TestMessageCodec_ResolvesResponsesByTheRequestFunctionKey(t *testing.T) {
 	assert.Equal(t, mustDecodeHex(t, "11223344"), readResponse.GetBlock())
 }
 
+// receiveWithoutPanicking fails the test instead of the test binary when Receive panics.
+func receiveWithoutPanicking(t *testing.T, codec *MessageCodec) (message spi.Message, err error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Receive panicked: %v", r)
+		}
+	}()
+	return codec.Receive(testutils.TestContext(t))
+}
+
+// A client only receives responses, and a UMAS response carries the function key FE or FD. A frame
+// without one is dropped, and the request's function key stays tracked for the real answer. The second
+// frame would parse as a write request whose isArray nibble promises an array length the frame ends
+// before.
+func TestMessageCodec_ReceiveDropsAFrameWhichIsNotAUmasResponse(t *testing.T) {
+	codec, transportInstance := newTestCodec(t)
+
+	readRequest := readWriteModel.NewModbusTcpADU(7, 0,
+		readWriteModel.NewUmasPDU(readWriteModel.NewUmasPDUReadVariableRequest(0, 0, 1,
+			[]readWriteModel.VariableReadRequestReference{
+				readWriteModel.NewVariableReadRequestReference(0, 3, 0, 0, 0, nil),
+			})))
+	require.NoError(t, codec.Send(testutils.TestContext(t), "ReadVariable", readRequest))
+	drainAll(transportInstance)
+
+	// Transaction 0007, length 0003, unit 00, function code 5A, pairing key 00 and no function key.
+	transportInstance.FillReadBuffer(mustDecodeHex(t, "000700000003"+"00"+"5a00"))
+	// Transaction 0007, length 0010, unit 00, function code 5A, pairing key 00, UMAS function key 23
+	// (write variable), CRC, one variable, isArray 1 and size index 1, block, base offset and offset,
+	// and no array length.
+	transportInstance.FillReadBuffer(mustDecodeHex(t, "000700000010"+"00"+"5a0023"+"00000000"+"01"+"11"+"000000000000"))
+	// The real answer to the read.
+	transportInstance.FillReadBuffer(mustDecodeHex(t, "00070000000800"+"5a00fe"+"11223344"))
+
+	for range 2 {
+		message, err := receiveWithoutPanicking(t, codec)
+		assert.NoError(t, err)
+		assert.Nil(t, message, "a frame without a response function key is not a response")
+	}
+
+	message, err := receiveWithoutPanicking(t, codec)
+	require.NoError(t, err)
+	require.NotNil(t, message, "the frame after the dropped ones has to still be readable")
+	umasPdu, ok := message.(readWriteModel.ModbusTcpADU).GetPdu().(readWriteModel.UmasPDU)
+	require.True(t, ok)
+	_, ok = umasPdu.GetItem().(readWriteModel.UmasPDUReadVariableResponse)
+	assert.True(t, ok, "%T is not a read-variable response: the dropped frame used up the request's function key", umasPdu.GetItem())
+}
+
+func TestLacksUmasResponseKey(t *testing.T) {
+	for _, testCase := range []struct {
+		name  string
+		frame string
+		want  bool
+	}{
+		{name: "a success response", frame: "000100000004" + "00" + "5a00fe", want: false},
+		{name: "an error response", frame: "000100000004" + "00" + "5a00fd", want: false},
+		{name: "a request function key", frame: "000100000004" + "00" + "5a0022", want: true},
+		{name: "function key zero", frame: "000100000004" + "00" + "5a0000", want: true},
+		{name: "a UMAS frame without a function key", frame: "000100000003" + "00" + "5a00", want: true},
+		{name: "a Modbus exception", frame: "000100000003" + "00" + "da02", want: false},
+		{name: "another function code", frame: "000100000004" + "00" + "030023", want: false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.want, lacksUmasResponseKey(mustDecodeHex(t, testCase.frame)))
+		})
+	}
+}
+
 // Without a tracked request the very same bytes can only be read as the generic success response.
 // That is what an unsolicited packet, or one whose request has already timed out, looks like.
 func TestMessageCodec_UntrackedResponsesFallBackToTheGenericType(t *testing.T) {
