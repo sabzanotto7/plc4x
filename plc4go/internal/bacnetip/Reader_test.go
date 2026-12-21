@@ -45,6 +45,15 @@ func newTestReader(t *testing.T) *Reader {
 	}
 }
 
+// readRequestForAddress builds a one-tag PlcReadRequest from a tag address, for
+// decoding a ReadProperty ack, which has to answer the requested object and property.
+func readRequestForAddress(t *testing.T, tagName string, address string) apiModel.PlcReadRequest {
+	t.Helper()
+	tag, err := NewTagHandler().ParseTag(address)
+	require.NoError(t, err)
+	return spiModel.NewDefaultPlcReadRequest(map[string]apiModel.PlcTag{tagName: tag}, []string{tagName}, nil, nil)
+}
+
 // readRequestForTags wraps the test's tag names in a minimal PlcReadRequest so
 // the decoder has something to dispatch against.
 func readRequestForTags(tagNames ...string) apiModel.PlcReadRequest {
@@ -86,7 +95,7 @@ func buildReadPropertyAck(t *testing.T, objType uint16, instance uint32, propId 
 
 func TestToPlc4xReadResponse_RealPresentValue(t *testing.T) {
 	reader := newTestReader(t)
-	request := readRequestForTags("temp")
+	request := readRequestForAddress(t, "temp", "ANALOG_INPUT,1/PRESENT_VALUE")
 	ack := buildReadPropertyAck(
 		t,
 		uint16(readWriteModel.BACnetObjectType_ANALOG_INPUT),
@@ -107,7 +116,7 @@ func TestToPlc4xReadResponse_RealPresentValue(t *testing.T) {
 
 func TestToPlc4xReadResponse_BooleanPresentValue(t *testing.T) {
 	reader := newTestReader(t)
-	request := readRequestForTags("binIn")
+	request := readRequestForAddress(t, "binIn", "BINARY_INPUT,7/PRESENT_VALUE")
 	ack := buildReadPropertyAck(
 		t,
 		uint16(readWriteModel.BACnetObjectType_BINARY_INPUT),
@@ -123,7 +132,7 @@ func TestToPlc4xReadResponse_BooleanPresentValue(t *testing.T) {
 
 func TestToPlc4xReadResponse_CharacterStringObjectName(t *testing.T) {
 	reader := newTestReader(t)
-	request := readRequestForTags("name")
+	request := readRequestForAddress(t, "name", "DEVICE,1234/OBJECT_NAME")
 	ack := buildReadPropertyAck(
 		t,
 		uint16(readWriteModel.BACnetObjectType_DEVICE),
@@ -138,7 +147,7 @@ func TestToPlc4xReadResponse_CharacterStringObjectName(t *testing.T) {
 
 func TestToPlc4xReadResponse_UnsignedInteger(t *testing.T) {
 	reader := newTestReader(t)
-	request := readRequestForTags("count")
+	request := readRequestForAddress(t, "count", "ACCUMULATOR,2/PRESENT_VALUE")
 	ack := buildReadPropertyAck(
 		t,
 		uint16(readWriteModel.BACnetObjectType_ACCUMULATOR),
@@ -153,7 +162,7 @@ func TestToPlc4xReadResponse_UnsignedInteger(t *testing.T) {
 
 func TestToPlc4xReadResponse_Enumerated(t *testing.T) {
 	reader := newTestReader(t)
-	request := readRequestForTags("state")
+	request := readRequestForAddress(t, "state", "BINARY_OUTPUT,1/PRESENT_VALUE")
 	ack := buildReadPropertyAck(
 		t,
 		uint16(readWriteModel.BACnetObjectType_BINARY_OUTPUT),
@@ -168,7 +177,7 @@ func TestToPlc4xReadResponse_Enumerated(t *testing.T) {
 
 func TestToPlc4xReadResponse_Null(t *testing.T) {
 	reader := newTestReader(t)
-	request := readRequestForTags("nullProp")
+	request := readRequestForAddress(t, "nullProp", "ANALOG_INPUT,1/OUT_OF_SERVICE")
 	ack := buildReadPropertyAck(
 		t,
 		uint16(readWriteModel.BACnetObjectType_ANALOG_INPUT),
@@ -181,6 +190,116 @@ func TestToPlc4xReadResponse_Null(t *testing.T) {
 	val := resp.GetValue("nullProp")
 	require.NotNil(t, val)
 	assert.Equal(t, apiValues.NULL, val.GetPlcValueType())
+}
+
+// readPropertyAckFor builds a ReadProperty ack carrying REAL 12.5 that names the given
+// object, property and optional array index, whatever was requested.
+func readPropertyAckFor(objectType uint16, instance uint32, property uint32, arrayIndex *uint) readWriteModel.APDUComplexAck {
+	var index readWriteModel.BACnetContextTagUnsignedInteger
+	if arrayIndex != nil {
+		index = readWriteModel.CreateBACnetContextTagUnsignedInteger(2, *arrayIndex)
+	}
+	serviceAck := readWriteModel.NewBACnetServiceAckReadProperty(
+		0,
+		readWriteModel.CreateBACnetContextTagObjectIdentifier(0, objectType, instance),
+		readWriteModel.CreateBACnetPropertyIdentifierTagged(1, property),
+		index,
+		constructedDataFromTag(readWriteModel.CreateBACnetApplicationTagReal(12.5)),
+	)
+	return readWriteModel.NewAPDUComplexAck(false, false, 1, nil, nil, serviceAck, nil, nil)
+}
+
+// A ReadProperty ack echoes the object, property and array index it answers. One that
+// names anything else is not the answer to this request, so its value must not be
+// reported for the requested tag.
+func TestToPlc4xReadResponse_RejectsAckForAnotherObjectOrProperty(t *testing.T) {
+	analogInput := uint16(readWriteModel.BACnetObjectType_ANALOG_INPUT)
+	analogOutput := uint16(readWriteModel.BACnetObjectType_ANALOG_OUTPUT)
+	device := uint16(readWriteModel.BACnetObjectType_DEVICE)
+	presentValue := uint32(readWriteModel.BACnetPropertyIdentifier_PRESENT_VALUE)
+	priorityArray := uint32(readWriteModel.BACnetPropertyIdentifier_PRIORITY_ARRAY)
+	for _, tc := range []struct {
+		name     string
+		address  string
+		ack      readWriteModel.APDUComplexAck
+		answered string
+	}{
+		{"other instance", "ANALOG_INPUT,1/PRESENT_VALUE", readPropertyAckFor(analogInput, 2, presentValue, nil), "ANALOG_INPUT,2/PRESENT_VALUE"},
+		{"other object type", "ANALOG_INPUT,1/PRESENT_VALUE", readPropertyAckFor(uint16(readWriteModel.BACnetObjectType_ANALOG_VALUE), 1, presentValue, nil), "ANALOG_VALUE,1/PRESENT_VALUE"},
+		{"other property", "ANALOG_INPUT,1/PRESENT_VALUE", readPropertyAckFor(analogInput, 1, uint32(readWriteModel.BACnetPropertyIdentifier_MAX_PRES_VALUE), nil), "ANALOG_INPUT,1/MAX_PRES_VALUE"},
+		{"unrequested array index", "ANALOG_INPUT,1/PRESENT_VALUE", readPropertyAckFor(analogInput, 1, presentValue, new(uint(1))), "ANALOG_INPUT,1/PRESENT_VALUE[1]"},
+		{"other array index", "ANALOG_OUTPUT,1/PRIORITY_ARRAY[3]", readPropertyAckFor(analogOutput, 1, priorityArray, new(uint(4))), "ANALOG_OUTPUT,1/PRIORITY_ARRAY[4]"},
+		{"missing array index", "ANALOG_OUTPUT,1/PRIORITY_ARRAY[3]", readPropertyAckFor(analogOutput, 1, priorityArray, nil), "ANALOG_OUTPUT,1/PRIORITY_ARRAY"},
+		{"other proprietary object type", "512,7/1000", readPropertyAckFor(513, 7, 1000, nil), "513,7/1000"},
+		{"other proprietary property", "512,7/1000", readPropertyAckFor(512, 7, 1001, nil), "512,7/1001"},
+		{"wildcard device answered by another object type", "DEVICE,4194303/OBJECT_NAME", readPropertyAckFor(analogInput, 1234, uint32(readWriteModel.BACnetPropertyIdentifier_OBJECT_NAME), nil), "ANALOG_INPUT,1234/OBJECT_NAME"},
+		{"specific device answered by another device", "DEVICE,1234/OBJECT_NAME", readPropertyAckFor(device, 1235, uint32(readWriteModel.BACnetPropertyIdentifier_OBJECT_NAME), nil), "DEVICE,1235/OBJECT_NAME"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := newTestReader(t).ToPlc4xReadResponse(tc.ack, readRequestForAddress(t, "tag", tc.address))
+			require.Error(t, err, "the ack was decoded as %v", resp)
+			assert.Nil(t, resp)
+			assert.ErrorContains(t, err, "answers "+tc.answered+", not the requested "+tc.address)
+		})
+	}
+}
+
+func TestToPlc4xReadResponse_AcceptsAckForTheRequestedObjectAndProperty(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		address string
+		ack     readWriteModel.APDUComplexAck
+	}{
+		{"array element", "ANALOG_OUTPUT,1/PRIORITY_ARRAY[3]", readPropertyAckFor(uint16(readWriteModel.BACnetObjectType_ANALOG_OUTPUT), 1, uint32(readWriteModel.BACnetPropertyIdentifier_PRIORITY_ARRAY), new(uint(3)))},
+		{"proprietary object type and property", "512,7/1000", readPropertyAckFor(512, 7, 1000, nil)},
+		// Device instance 4194303 addresses whichever device receives the request, and
+		// that device answers with its own instance.
+		{"wildcard device instance", "DEVICE,4194303/OBJECT_NAME", readPropertyAckFor(uint16(readWriteModel.BACnetObjectType_DEVICE), 1234, uint32(readWriteModel.BACnetPropertyIdentifier_OBJECT_NAME), nil)},
+		{"wildcard device instance by number", "8,4194303/77", readPropertyAckFor(uint16(readWriteModel.BACnetObjectType_DEVICE), 1234, uint32(readWriteModel.BACnetPropertyIdentifier_OBJECT_NAME), nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := newTestReader(t).ToPlc4xReadResponse(tc.ack, readRequestForAddress(t, "tag", tc.address))
+			require.NoError(t, err)
+			assert.Equal(t, apiModel.PlcResponseCode_OK, resp.GetResponseCode("tag"))
+			assert.InDelta(t, 12.5, resp.GetValue("tag").GetFloat32(), 0.001)
+		})
+	}
+}
+
+// An ack must be for the service the request used: a ReadPropertyMultiple ack is not
+// the answer to a ReadProperty, nor the reverse.
+func TestToPlc4xReadResponse_RejectsAckForTheOtherReadService(t *testing.T) {
+	t.Run("ReadPropertyMultiple ack to a ReadProperty", func(t *testing.T) {
+		// ANALOG_INPUT,1: Present_Value = REAL 12.5
+		apduBytes := []byte{0x30, 1, 0x0E, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x1E, 0x29, 0x55, 0x4E, 0x44, 0x41, 0x48, 0x00, 0x00, 0x4F, 0x1F}
+		apdu, err := readWriteModel.APDUParse[readWriteModel.APDU](t.Context(), apduBytes, uint16(len(apduBytes)))
+		require.NoError(t, err)
+		_, ok := apdu.(readWriteModel.APDUComplexAck).GetServiceAck().(readWriteModel.BACnetServiceAckReadPropertyMultiple)
+		require.True(t, ok, "got %T", apdu.(readWriteModel.APDUComplexAck).GetServiceAck())
+
+		resp, err := newTestReader(t).ToPlc4xReadResponse(apdu, readRequestForAddress(t, "pv", "ANALOG_INPUT,1/PRESENT_VALUE"))
+		require.Error(t, err, "the ack was decoded as %v", resp)
+	})
+
+	t.Run("ReadProperty ack to a ReadPropertyMultiple", func(t *testing.T) {
+		tags := map[string]apiModel.PlcTag{}
+		for name, address := range map[string]string{"pv": "ANALOG_INPUT,1/PRESENT_VALUE", "other": "ANALOG_INPUT,2/PRESENT_VALUE"} {
+			tag, err := NewTagHandler().ParseTag(address)
+			require.NoError(t, err)
+			tags[name] = tag
+		}
+		request := spiModel.NewDefaultPlcReadRequest(tags, []string{"pv", "other"}, nil, nil)
+		ack := readPropertyAckFor(uint16(readWriteModel.BACnetObjectType_ANALOG_INPUT), 1, uint32(readWriteModel.BACnetPropertyIdentifier_PRESENT_VALUE), nil)
+
+		resp, err := newTestReader(t).ToPlc4xReadResponse(ack, request)
+		require.Error(t, err, "the ack was decoded as %v", resp)
+	})
+}
+
+func TestToPlc4xReadResponse_RejectsReadPropertyAckForATagOfAnotherDriver(t *testing.T) {
+	ack := readPropertyAckFor(uint16(readWriteModel.BACnetObjectType_ANALOG_INPUT), 1, uint32(readWriteModel.BACnetPropertyIdentifier_PRESENT_VALUE), nil)
+	_, err := newTestReader(t).ToPlc4xReadResponse(ack, readRequestForTags("foreign"))
+	assert.ErrorContains(t, err, "tag foreign is not a BACnet property tag")
 }
 
 // ── Error / Reject / Abort paths ───────────────────────────────────────────
@@ -276,7 +395,7 @@ func TestToPlc4xReadResponse_Segmented_DefensiveFallback(t *testing.T) {
 // reassembled, reparsed, and decoded back into the original value.
 func TestReassembledSegments_RoundTrip(t *testing.T) {
 	reader := newTestReader(t)
-	request := readRequestForTags("big")
+	request := readRequestForAddress(t, "big", "ANALOG_INPUT,1/PRESENT_VALUE")
 
 	serviceAck := readWriteModel.NewBACnetServiceAckReadProperty(
 		0,
@@ -315,6 +434,32 @@ func TestReassembledSegments_RoundTrip(t *testing.T) {
 	val := resp.GetValue("big")
 	require.NotNil(t, val)
 	assert.InDelta(t, 23.5, val.GetFloat32(), 0.001)
+}
+
+// The identity check also applies to an ack reassembled from segments.
+func TestReassembledSegments_AckForAnotherObjectIsRejected(t *testing.T) {
+	serviceAck := readWriteModel.NewBACnetServiceAckReadProperty(
+		0,
+		readWriteModel.CreateBACnetContextTagObjectIdentifier(0, uint16(readWriteModel.BACnetObjectType_ANALOG_INPUT), 2),
+		readWriteModel.CreateBACnetPropertyIdentifierTagged(1, uint32(readWriteModel.BACnetPropertyIdentifier_PRESENT_VALUE)),
+		nil,
+		constructedDataFromTag(readWriteModel.CreateBACnetApplicationTagReal(23.5)),
+	)
+	fullBytes, err := serviceAck.Serialize()
+	require.NoError(t, err)
+	split := len(fullBytes) / 2
+	r := NewInboundReassembler(7, 1, testMaxSegments, testMaxBytes)
+	_, err = r.AcceptSegment(readWriteModel.NewAPDUComplexAck(true, true, 7, ptrU8(0), ptrU8(1), nil, nil, fullBytes[:split]))
+	require.NoError(t, err)
+	_, err = r.AcceptSegment(readWriteModel.NewAPDUComplexAck(true, false, 7, ptrU8(1), ptrU8(1), nil, nil, fullBytes[split:]))
+	require.NoError(t, err)
+	require.True(t, r.Complete())
+	parsed, err := readWriteModel.BACnetServiceAckParse[readWriteModel.BACnetServiceAck](context.Background(), r.Bytes(), uint32(len(r.Bytes())))
+	require.NoError(t, err)
+
+	resp, err := newTestReader(t).decodeServiceAck(parsed, readRequestForAddress(t, "big", "ANALOG_INPUT,1/PRESENT_VALUE"))
+	require.Error(t, err, "the ack was decoded as %v", resp)
+	assert.ErrorContains(t, err, "ANALOG_INPUT,2/PRESENT_VALUE")
 }
 
 //go:fix inline

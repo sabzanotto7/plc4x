@@ -70,6 +70,14 @@ Bug Fixes
   the whole frame is buffered.
 - The plc4go S7 driver rejects read items whose byte count differs from the requested size.
 
+- plc4go BACnet/IP: a ReadProperty reply with the request's
+  invoke ID was decoded even when it named another object,
+  property or array index, and its value was returned for the
+  requested tag. Such a reply now fails the read, as does a
+  ReadPropertyMultiple reply to a ReadProperty request and the
+  reverse. A request for Device instance 4194303 still accepts
+  the answering device's own instance.
+
 - plc4go ADS: a connection string option the driver does not
   read was dropped without a word, so a misspelt one looked
   accepted and did nothing. Like the other plc4go drivers and

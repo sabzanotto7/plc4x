@@ -332,3 +332,33 @@ func TestNativeBacnetRead_EnumReplyKeepsConnectionUsable(t *testing.T) {
 	assert.Equal(t, apiModel.PlcResponseCode_OK, code)
 	assert.InDelta(t, 23.5, val, 0.001)
 }
+
+// The device answers with the request's invoke ID but for another object. Through
+// the public read API, that reply must fail the read instead of returning its value
+// for the requested tag.
+func TestNativeBacnetRead_AckForAnotherObjectFailsTheRead(t *testing.T) {
+	log := testutils.ProduceTestingLogger(t)
+	device := startRawReplyDevice(t, func(property model.BACnetPropertyIdentifier, invokeId uint8) []byte {
+		return readPropertyAckFrame(invokeId, model.BACnetObjectType_ANALOG_INPUT, 2, property, 0x44, 0x41, 0x48, 0x00, 0x00)
+	})
+
+	dm := plc4go.NewPlcDriverManager(options.WithCustomLogger(log))
+	dm.RegisterDriver(NewDriver(options.WithCustomLogger(log)))
+	apiTransports.RegisterUdpTransport(dm)
+	connStr := fmt.Sprintf("bacnet-ip:udp://127.0.0.1:%d?local-port=0&ApduTimeoutMs=2000", device.conn.LocalAddr().(*net.UDPAddr).Port)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	conn, err := dm.GetConnection(ctx, connStr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	rr, err := conn.ReadRequestBuilder().AddTagAddress("pv", "ANALOG_INPUT,1/PRESENT_VALUE").Build()
+	require.NoError(t, err)
+	select {
+	case <-ctx.Done():
+		t.Fatal("read timed out")
+	case res := <-rr.Execute(ctx):
+		require.Error(t, res.GetErr(), "the reply for ANALOG_INPUT,2 was returned as %v", res.GetResponse())
+		assert.ErrorContains(t, res.GetErr(), "ANALOG_INPUT,2/PRESENT_VALUE")
+	}
+}

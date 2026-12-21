@@ -21,6 +21,7 @@ package bacnetip
 
 import (
 	"context"
+	"fmt"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -74,13 +75,7 @@ func (m *Reader) Read(ctx context.Context, readRequest apiModel.PlcReadRequest) 
 		}
 		// create the service request
 		var serviceRequest readWriteModel.BACnetConfirmedServiceRequest
-		quantity := uint32(1)
-		if len(readRequest.GetTag(readRequest.GetTagNames()[0]).GetArrayInfo()) > 0 {
-			// GetSize, not upper minus lower: both bounds are inclusive, so subtracting them
-			// counts one element short of what the caller asked for.
-			quantity = readRequest.GetTag(readRequest.GetTagNames()[0]).GetArrayInfo()[0].GetSize()
-		}
-		if isMultiRequest := len(readRequest.GetTagNames()) > 1 || quantity > 1; !isMultiRequest {
+		if sendsReadProperty(readRequest) {
 			// Single request
 			singleTag := readRequest.GetTag(readRequest.GetTagNames()[0]).(BacNetPlcTag)
 			objectIdentifier := readWriteModel.CreateBACnetContextTagObjectIdentifier(0, singleTag.GetObjectId().getId(), singleTag.GetObjectId().ObjectIdInstance)
@@ -290,6 +285,19 @@ func (m *Reader) Read(ctx context.Context, readRequest apiModel.PlcReadRequest) 
 	return result
 }
 
+// sendsReadProperty reports whether Read sends the request as one ReadProperty
+// rather than as a ReadPropertyMultiple.
+func sendsReadProperty(readRequest apiModel.PlcReadRequest) bool {
+	tagNames := readRequest.GetTagNames()
+	if len(tagNames) != 1 {
+		return false
+	}
+	arrayInfo := readRequest.GetTag(tagNames[0]).GetArrayInfo()
+	// GetSize, not upper minus lower: both bounds are inclusive, so subtracting them
+	// counts one element short of what the caller asked for.
+	return len(arrayInfo) == 0 || arrayInfo[0].GetSize() <= 1
+}
+
 func (m *Reader) ToPlc4xReadResponse(apdu readWriteModel.APDU, readRequest apiModel.PlcReadRequest) (apiModel.PlcReadResponse, error) {
 	tagNames := readRequest.GetTagNames()
 	responseCodes := map[string]apiModel.PlcResponseCode{}
@@ -349,15 +357,22 @@ func (m *Reader) decodeServiceAck(serviceAckMsg readWriteModel.BACnetServiceAck,
 		if len(tagNames) == 0 {
 			return nil, errors.New("ReadProperty response without a corresponding requested tag")
 		}
+		tag, ok := readRequest.GetTag(tagNames[0]).(BacNetPlcTag)
+		if !ok || len(tag.GetProperties()) == 0 {
+			return nil, errors.Errorf("tag %s is not a BACnet property tag", tagNames[0])
+		}
+		if !sendsReadProperty(readRequest) {
+			return nil, errors.New("ReadProperty ack to a ReadPropertyMultiple request")
+		}
+		if err := checkReadPropertyAckIdentity(tag, serviceAck); err != nil {
+			return nil, err
+		}
 		responseCodes[tagNames[0]] = apiModel.PlcResponseCode_OK
 		plcValues[tagNames[0]] = constructedDataToPlcValue(serviceAck.GetValues())
-		// Any extra requested tags (shouldn't happen with single ReadProperty,
-		// but be defensive) get NOT_FOUND.
-		for _, n := range tagNames[1:] {
-			responseCodes[n] = apiModel.PlcResponseCode_NOT_FOUND
-			plcValues[n] = spiValues.NewPlcNULL()
-		}
 	case readWriteModel.BACnetServiceAckReadPropertyMultiple:
+		if sendsReadProperty(readRequest) {
+			return nil, errors.New("ReadPropertyMultiple ack to a ReadProperty request")
+		}
 		data := serviceAck.GetData()
 		if len(tagNames) != len(data) {
 			return nil, errors.Errorf("ReadPropertyMultiple expected %d results, got %d", len(tagNames), len(data))
@@ -383,6 +398,62 @@ func (m *Reader) decodeServiceAck(serviceAckMsg readWriteModel.BACnetServiceAck,
 	}
 
 	return spiModel.NewDefaultPlcReadResponse(readRequest, responseCodes, plcValues), nil
+}
+
+// wildcardDeviceInstance in a request for a Device object addresses whichever device
+// receives it; that device answers with its own instance.
+const wildcardDeviceInstance = 0x3FFFFF
+
+// checkReadPropertyAckIdentity fails an ack that names another object, property or
+// array index than the request. The invoke ID is the only thing that pairs the ack
+// with the request, and a late, misrouted or faulty reply can carry the same one.
+func checkReadPropertyAckIdentity(tag BacNetPlcTag, ack readWriteModel.BACnetServiceAckReadProperty) error {
+	requestedObject, requestedProperty := tag.GetObjectId(), tag.GetProperties()[0]
+	answeredObject, answeredProperty := ackObjectAndProperty(ack)
+	arrayIndex := ack.GetArrayIndex()
+
+	sameInstance := answeredObject.ObjectIdInstance == requestedObject.ObjectIdInstance ||
+		(requestedObject.getId() == uint16(readWriteModel.BACnetObjectType_DEVICE) && requestedObject.ObjectIdInstance == wildcardDeviceInstance)
+	sameArrayIndex := (arrayIndex == nil) == (requestedProperty.ArrayIndex == nil) &&
+		(arrayIndex == nil || arrayIndex.GetActualValue() == uint64(*requestedProperty.ArrayIndex))
+	if answeredObject.getId() == requestedObject.getId() && sameInstance && answeredProperty.getId() == requestedProperty.getId() && sameArrayIndex {
+		return nil
+	}
+	answered := answeredObject.addressString() + "/" + answeredProperty.addressString()
+	if arrayIndex != nil {
+		answered += fmt.Sprintf("[%d]", arrayIndex.GetActualValue())
+	}
+	requested := requestedObject.addressString() + "/" + requestedProperty.addressString()
+	return errors.Errorf("ReadProperty ack answers %s, not the requested %s", answered, requested)
+}
+
+// ackObjectAndProperty reads the object and property an ack names, with the raw
+// number for a type or property this model does not know.
+func ackObjectAndProperty(ack readWriteModel.BACnetServiceAckReadProperty) (objectId, property) {
+	payload := ack.GetObjectIdentifier().GetPayload()
+	object := objectId{ObjectIdInstance: payload.GetInstanceNumber()}
+	objectType := uint16(payload.GetObjectType())
+	if payload.GetIsProprietary() {
+		objectType = payload.GetProprietaryValue()
+	}
+	if known, ok := readWriteModel.BACnetObjectTypeByValue(objectType); ok && !payload.GetIsProprietary() {
+		object.ObjectIdType = &known
+	} else {
+		object.ObjectIdTypeProprietary = &objectType
+	}
+
+	tagged := ack.GetPropertyIdentifier()
+	var prop property
+	propertyId := uint32(tagged.GetValue())
+	if tagged.GetIsProprietary() {
+		propertyId = tagged.GetProprietaryValue()
+	}
+	if known, ok := readWriteModel.BACnetPropertyIdentifierByValue(propertyId); ok && !tagged.GetIsProprietary() {
+		prop.PropertyIdentifier = &known
+	} else {
+		prop.PropertyIdentifierProprietary = &propertyId
+	}
+	return object, prop
 }
 
 // readResultsToPlcValue collapses a ReadPropertyMultiple result list to a
