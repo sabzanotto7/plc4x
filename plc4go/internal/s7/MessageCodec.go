@@ -21,6 +21,7 @@ package s7
 
 import (
 	"context"
+	"encoding/binary"
 	"sync"
 
 	"github.com/rs/zerolog"
@@ -42,6 +43,13 @@ type MessageCodec struct {
 	unsolicitedUserData  chan model.S7MessageUserData `ignore:"true"`
 	unsolicitedCloseOnce sync.Once                    `ignore:"true"`
 
+	// pduSize is the S7 PDU size the connection offers. No message from the peer may be longer.
+	pduSize uint16
+	// fragments holds the user data of COTP data TPDUs received before the one that ends the
+	// message. The receive worker can start a Receive before a timed-out one returns.
+	fragments      []byte     `ignore:"true"`
+	fragmentsMutex sync.Mutex `ignore:"true"`
+
 	passLogToModel bool
 	log            zerolog.Logger
 }
@@ -50,11 +58,12 @@ var (
 	_ spi.TransportInstanceExposer = (*MessageCodec)(nil)
 )
 
-func NewMessageCodec(transportInstance transports.TransportInstance, _options ...options.WithOption) *MessageCodec {
+func NewMessageCodec(transportInstance transports.TransportInstance, pduSize uint16, _options ...options.WithOption) *MessageCodec {
 	passLoggerToModel, _ := options.ExtractPassLoggerToModel(_options...)
 	extractCustomLogger := options.ExtractCustomLoggerOrDefaultToGlobal(_options...)
 	codec := &MessageCodec{
 		unsolicitedUserData: make(chan model.S7MessageUserData, 100),
+		pduSize:             pduSize,
 		passLogToModel:      passLoggerToModel,
 		log:                 extractCustomLogger,
 	}
@@ -180,6 +189,9 @@ func (m *MessageCodec) Receive(ctx context.Context) (spi.Message, error) {
 			// TODO: Possibly clean up ...
 			return nil, nil
 		}
+		if data, err = m.reassemble(data); err != nil || data == nil {
+			return nil, err
+		}
 		ctxForModel := options.GetLoggerContextForModel(ctx, m.log, options.WithPassLoggerToModel(m.passLogToModel))
 		tpktPacket, err := model.TPKTPacketParse(ctxForModel, data)
 		if err != nil {
@@ -194,4 +206,41 @@ func (m *MessageCodec) Receive(ctx context.Context) (spi.Message, error) {
 	}
 	// TODO: maybe we return here a not enough error error
 	return nil, nil
+}
+
+// reassemble collects the user data of COTP data TPDUs until one carries the end-of-transmission
+// mark: ISO 8073 lets a sender split one message over several of them. It returns nil while the
+// message is incomplete, and otherwise a frame holding the whole message in one data TPDU.
+func (m *MessageCodec) reassemble(frame []byte) ([]byte, error) {
+	// TPKT header, the COTP length indicator, the TPDU code and, in a data TPDU, the eot bit.
+	if len(frame) < 7 || frame[5] != 0xF0 || frame[4] < 2 || 5+int(frame[4]) > len(frame) {
+		return frame, nil
+	}
+	headerEnd := 5 + int(frame[4])
+	userData := frame[headerEnd:]
+	endOfTransmission := frame[6]&0x80 != 0
+	m.fragmentsMutex.Lock()
+	defer m.fragmentsMutex.Unlock()
+	if endOfTransmission && len(m.fragments) == 0 {
+		return frame, nil
+	}
+	// Bounded by what the connection offered, not by what the peer announces. The rebuilt
+	// frame's TPKT length must also fit in 16 bits, which a PDU size near 64 KiB would not.
+	size := len(m.fragments) + len(userData)
+	if size > int(m.pduSize) || headerEnd+size > 0xFFFF {
+		m.fragments = nil
+		return nil, transports.NewTransportError(transports.TransportErrorFatal,
+			errors.Errorf("COTP data TPDUs carry a message of more than the %d bytes of the offered PDU size", m.pduSize))
+	}
+	if !endOfTransmission {
+		m.fragments = append(m.fragments, userData...)
+		return nil, nil
+	}
+	whole := make([]byte, 0, headerEnd+size)
+	whole = append(whole, frame[:headerEnd]...)
+	whole = append(whole, m.fragments...)
+	whole = append(whole, userData...)
+	binary.BigEndian.PutUint16(whole[2:], uint16(len(whole)))
+	m.fragments = nil
+	return whole, nil
 }

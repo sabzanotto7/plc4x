@@ -52,6 +52,10 @@ func (d *MessageCodec) SerializeWithWriteBuffer(ctx context.Context, writeBuffer
 		return err
 	}
 
+	if err := writeBuffer.WriteUint16("pduSize", 16, d.pduSize); err != nil {
+		return err
+	}
+
 	if err := writeBuffer.WriteBit("passLogToModel", d.passLogToModel); err != nil {
 		return err
 	}

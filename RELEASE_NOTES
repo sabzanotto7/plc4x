@@ -69,6 +69,12 @@ Bug Fixes
   waited for its timeout. The driver now keeps reading until
   the whole frame is buffered.
 - The plc4go S7 driver rejects read items whose byte count differs from the requested size.
+- plc4go S7: a message split over several COTP data TPDUs was
+  decoded one TPDU at a time, and a TPDU without the
+  end-of-transmission mark was decoded before the message ended.
+  The driver now joins the TPDUs of a message and decodes it once
+  the last one arrives. A message longer than the offered PDU
+  size closes the connection.
 
 - plc4go ADS: a connection string option the driver does not
   read was dropped without a word, so a misspelt one looked
