@@ -246,6 +246,29 @@ func TestConnection_ReadMapsAShortPayload(t *testing.T) {
 	}
 }
 
+// TestConnection_ReadMapsAnExcessPayload is the same mapping for a payload longer than the tag. A
+// Batch Read answer holds exactly the points asked for, so a longer one answers another request,
+// and the words this tag asked for must not be taken from it.
+func TestConnection_ReadMapsAnExcessPayload(t *testing.T) {
+	tests := []struct {
+		name         string
+		address      string
+		responseData []byte
+	}{
+		{name: "two words for a WORD", address: "D350", responseData: []byte{0x2A, 0x00, 0x07, 0x00}},
+		{name: "one byte too many", address: "D350", responseData: []byte{0x2A, 0x00, 0x07}},
+		{name: "three words for a REAL", address: "D350:REAL", responseData: []byte{0x00, 0x00, 0x80, 0x3F, 0x00, 0x00}},
+		{name: "one word too many for a list", address: "D350[0..1]:WORD", responseData: []byte{0x01, 0x00, 0x02, 0x00, 0x03, 0x00}},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			response, _ := readTag(t, testCase.address, 0x0000, testCase.responseData)
+			assert.Equal(t, apiModel.PlcResponseCode_INVALID_DATA, response.GetResponseCode("hurz"))
+			assert.Nil(t, response.GetValue("hurz"))
+		})
+	}
+}
+
 // TestConnection_ReadTimesOut is the "always complete the result channel" case for the read path: a
 // device that accepts the connection and then says nothing must not hang the caller.
 func TestConnection_ReadTimesOut(t *testing.T) {

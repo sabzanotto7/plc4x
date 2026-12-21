@@ -53,6 +53,10 @@ Incompatible changes
 Bug Fixes
 ---------
 
+- plc4go SLMP: a read whose response carries more data than
+  the tag asked for fails with INVALID_DATA. The driver used to
+  decode the leading words and report them as OK.
+
 - plc4j ADS: a value whose type is named after another one - an
   enum, an alias (T_MaxString, HRESULT, a struct alias), a
   subrange, a POINTER TO - was taken for a struct and read as an

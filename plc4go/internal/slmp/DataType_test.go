@@ -133,15 +133,6 @@ func TestDataType_DecodeLittleEndian(t *testing.T) {
 				assert.Equal(t, int32(2), value.GetList()[1].GetInt32())
 			},
 		},
-		{
-			// A device is free to answer with more than was asked for; the points that were asked
-			// for are still right.
-			name: "a longer payload than needed is tolerated", dataType: DataTypeWORD,
-			data: []byte{0xAB, 0x56, 0xFF, 0xFF}, quantity: 1,
-			assert: func(t *testing.T, value apiValues.PlcValue) {
-				assert.Equal(t, uint16(0x56AB), value.GetUint16())
-			},
-		},
 	}
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -165,6 +156,31 @@ func TestDataType_DecodeRejectsShortPayloads(t *testing.T) {
 		{name: "one word for a double word", dataType: DataTypeDINT, data: []byte{0x01, 0x02}, quantity: 1},
 		{name: "one word short of a list", dataType: DataTypeWORD, data: []byte{0x01, 0x02}, quantity: 2},
 		{name: "one word short of a REAL list", dataType: DataTypeREAL, data: make([]byte, 6), quantity: 2},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			value, err := testCase.dataType.Decode(testCase.data, testCase.quantity)
+			assert.Error(t, err)
+			assert.Nil(t, value)
+		})
+	}
+}
+
+// TestDataType_DecodeRejectsExcessPayloads is the other side of the length check: a Batch Read
+// answers with exactly the points it asked for, so a payload that carries more is not the answer to
+// this request and none of it may become a value.
+func TestDataType_DecodeRejectsExcessPayloads(t *testing.T) {
+	tests := []struct {
+		name     string
+		dataType DataType
+		data     []byte
+		quantity uint16
+	}{
+		{name: "two words for one", dataType: DataTypeWORD, data: []byte{0xAB, 0x56, 0xFF, 0xFF}, quantity: 1},
+		{name: "one byte too many", dataType: DataTypeWORD, data: []byte{0xAB, 0x56, 0xFF}, quantity: 1},
+		{name: "three words for a double word", dataType: DataTypeDINT, data: make([]byte, 6), quantity: 1},
+		{name: "one word too many for a list", dataType: DataTypeWORD, data: make([]byte, 6), quantity: 2},
+		{name: "one REAL too many for a list", dataType: DataTypeREAL, data: make([]byte, 12), quantity: 2},
 	}
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {

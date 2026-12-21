@@ -99,17 +99,19 @@ func (d DataType) GetValueType() apiValues.PlcValueType {
 	return apiValues.NULL
 }
 
-// Decode reads quantity elements of this type out of the little-endian response payload. A payload
-// shorter than required is an error the caller maps to INVALID_DATA, matching how plc4j's
-// SlmpDataType.decode returns null for it.
+// Decode reads quantity elements of this type out of the little-endian response payload, which has
+// to be exactly quantity elements long. Any other length is an error the caller maps to
+// INVALID_DATA. plc4j's SlmpDataType.decode returns null for a short payload.
 //
-// Deliberately tolerant of a payload that is longer than required: a device is free to answer with
-// the points that were asked for and nothing about the extra bytes makes the requested ones wrong.
+// A longer payload is refused too. A Batch Read answer holds exactly the points the request asked
+// for, so a longer one answers some other request: 3E frames carry no correlation id, and a late
+// answer to a larger read must not have its first words taken as this tag's value. An answer of the
+// same length can't be told apart this way, see acceptsAnyResponseFrame.
 func (d DataType) Decode(responseData []byte, quantity uint16) (apiValues.PlcValue, error) {
 	requiredBytes := int(quantity) * int(d.WordsPerElement()) * 2
-	if len(responseData) < requiredBytes {
-		return nil, errors.Errorf("SLMP response carries %d byte(s) but %d are needed for %d %s element(s)",
-			len(responseData), requiredBytes, quantity, d)
+	if len(responseData) != requiredBytes {
+		return nil, errors.Errorf("SLMP response carries %d byte(s) but %d %s element(s) take exactly %d",
+			len(responseData), quantity, d, requiredBytes)
 	}
 	if quantity == 1 {
 		return d.decodeOne(responseData), nil
