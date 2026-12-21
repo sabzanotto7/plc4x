@@ -38,7 +38,6 @@ import (
 	"github.com/apache/plc4x/plc4go/spi/options"
 	"github.com/apache/plc4x/plc4go/spi/tracer"
 	"github.com/apache/plc4x/plc4go/spi/transactions"
-	"github.com/apache/plc4x/plc4go/spi/utils"
 )
 
 type TpduGenerator struct {
@@ -172,30 +171,39 @@ func (c *Connection) Connect(ctx context.Context) error {
 	return nil
 }
 
-func (c *Connection) setupConnection(ctx context.Context) error {
+func (c *Connection) setupConnection(ctx context.Context) (err error) {
+	// A failed setup leaves nothing to use, and the caller of Connect gets no connection to
+	// close. Close it here, on the setup goroutine: an expectation's error handler runs on a
+	// codec worker, and Close waits for those.
+	defer func() {
+		if err != nil {
+			if closeErr := c.Close(); closeErr != nil {
+				c.log.Warn().Err(closeErr).Msg("Error closing the connection after its setup failed")
+			}
+		}
+	}()
 	c.log.Debug().Msg("Sending COTP Connection Request")
 	// Open the session on ISO Transport Protocol first.
 	cotpConnectionResult := make(chan readWriteModel.COTPPacketConnectionResponse, 1)
 	cotpConnectionErrorChan := make(chan error, 1)
+	refused := make(chan error, 1)
 	if err := c.messageCodec.SendRequest(ctx, "setup_connection", readWriteModel.NewTPKTPacket(c.createCOTPConnectionRequest()), func(message spi.Message) bool {
-		tpktPacket := message.(readWriteModel.TPKTPacket)
-		if tpktPacket == nil {
+		tpktPacket, ok := message.(readWriteModel.TPKTPacket)
+		if !ok {
 			return false
 		}
-		cotpPacketConnectionResponse := tpktPacket.GetPayload().(readWriteModel.COTPPacketConnectionResponse)
-		return cotpPacketConnectionResponse != nil
+		_, ok = tpktPacket.GetPayload().(readWriteModel.COTPPacketConnectionResponse)
+		return ok || refusal(message) != nil
 	}, func(message spi.Message) error {
+		if err := refusal(message); err != nil {
+			refused <- err
+			return nil
+		}
 		tpktPacket := message.(readWriteModel.TPKTPacket)
 		cotpPacketConnectionResponse := tpktPacket.GetPayload().(readWriteModel.COTPPacketConnectionResponse)
 		cotpConnectionResult <- cotpPacketConnectionResponse
 		return nil
 	}, func(err error) error {
-		// If this is a timeout, do a check if the connection requires a reconnection
-		var timeoutError utils.TimeoutError
-		if errors.As(err, &timeoutError) {
-			c.log.Warn().Msg("Timeout during Connection establishing, closing channel...")
-			c.Close()
-		}
 		cotpConnectionErrorChan <- errors.Wrap(err, "got error processing request")
 		return nil
 	}); err != nil {
@@ -216,7 +224,7 @@ func (c *Connection) setupConnection(ctx context.Context) error {
 			}
 			cotpPacketData, ok := tpktPacket.GetPayload().(readWriteModel.COTPPacketData)
 			if !ok {
-				return false
+				return refusal(message) != nil
 			}
 			messageResponseData, ok := cotpPacketData.GetPayload().(readWriteModel.S7MessageResponseData)
 			if !ok {
@@ -225,6 +233,10 @@ func (c *Connection) setupConnection(ctx context.Context) error {
 			_, ok = messageResponseData.GetParameter().(readWriteModel.S7ParameterSetupCommunication)
 			return ok
 		}, func(message spi.Message) error {
+			if err := refusal(message); err != nil {
+				refused <- err
+				return nil
+			}
 			tpktPacket := message.(readWriteModel.TPKTPacket)
 			cotpPacketData := tpktPacket.GetPayload().(readWriteModel.COTPPacketData)
 			messageResponseData := cotpPacketData.GetPayload().(readWriteModel.S7MessageResponseData)
@@ -232,14 +244,6 @@ func (c *Connection) setupConnection(ctx context.Context) error {
 			s7ConnectionResult <- setupCommunication
 			return nil
 		}, func(err error) error {
-			// If this is a timeout, do a check if the connection requires a reconnection
-			var timeoutError utils.TimeoutError
-			if errors.As(err, &timeoutError) {
-				c.log.Warn().Msg("Timeout during Connection establishing, closing channel...")
-				if err := c.Close(); err != nil {
-					c.log.Error().Err(err).Msg("Error during closing of connection")
-				}
-			}
 			s7ConnectionErrorChan <- errors.Wrap(err, "got error processing request")
 			return nil
 		}); err != nil {
@@ -270,10 +274,31 @@ func (c *Connection) setupConnection(ctx context.Context) error {
 			return nil
 		case err := <-s7ConnectionErrorChan:
 			return errors.Wrap(err, "Error receiving S7 Connection Request")
+		case err := <-refused:
+			return errors.Wrap(err, "Error receiving S7 Connection Request")
+		case <-ctx.Done():
+			return errors.Wrap(ctx.Err(), "Error receiving S7 Connection Request")
 		}
 	case err := <-cotpConnectionErrorChan:
 		return errors.Wrap(err, "Error receiving of COTP Connection Request")
+	case err := <-refused:
+		return errors.Wrap(err, "Error receiving of COTP Connection Request")
+	case <-ctx.Done():
+		return errors.Wrap(ctx.Err(), "Error receiving of COTP Connection Request")
 	}
+}
+
+// refusal returns an error for a COTP disconnect request, with which ISO 8073 lets the PLC refuse
+// or end the connection, and nil for any other message.
+func refusal(message spi.Message) error {
+	tpktPacket, ok := message.(readWriteModel.TPKTPacket)
+	if !ok {
+		return nil
+	}
+	if _, ok := tpktPacket.GetPayload().(readWriteModel.COTPPacketDisconnectRequest); ok {
+		return errors.New("the PLC refused the connection with a COTP disconnect request")
+	}
+	return nil
 }
 
 // identifyRemote determines the controller type and UserData-service capability. If the user

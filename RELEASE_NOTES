@@ -69,6 +69,12 @@ Bug Fixes
   waited for its timeout. The driver now keeps reading until
   the whole frame is buffered.
 - The plc4go S7 driver rejects read items whose byte count differs from the requested size.
+- plc4go S7: connecting to a PLC that refused the connection with
+  a COTP disconnect request, or that did not answer at all, never
+  returned: the timeout handler closed the connection from a
+  worker that the close waits for. Connecting now fails as soon
+  as the refusal arrives, or when the connect context ends, and
+  closes the socket.
 
 - plc4go ADS: a connection string option the driver does not
   read was dropped without a word, so a misspelt one looked
