@@ -70,6 +70,12 @@ Bug Fixes
   the whole frame is buffered.
 - The plc4go S7 driver rejects read items whose byte count differs from the requested size.
 
+- plc4go BACnet/IP: a Status_Flags value with more or fewer
+  than its four flags was decoded as if it were complete, so a
+  missing fault or out-of-service flag read as clear. Such a
+  value now fails its tag with INVALID_DATA, in reads and when
+  a COV notification reports it as the tag's value.
+
 - plc4go ADS: a connection string option the driver does not
   read was dropped without a word, so a misspelt one looked
   accepted and did nothing. Like the other plc4go drivers and

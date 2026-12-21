@@ -35,6 +35,7 @@ import (
 	apiModel "github.com/apache/plc4x/plc4go/pkg/api/model"
 	apiTransports "github.com/apache/plc4x/plc4go/pkg/api/transports"
 	model "github.com/apache/plc4x/plc4go/protocols/bacnetip/readwrite/model"
+	spiModel "github.com/apache/plc4x/plc4go/spi/model"
 	"github.com/apache/plc4x/plc4go/spi/options"
 	"github.com/apache/plc4x/plc4go/spi/testutils"
 )
@@ -176,7 +177,8 @@ func TestParseReadPropertyAck_NetworkPortBacnetIpMode(t *testing.T) {
 	require.NoError(t, err)
 	_, ok := values.(model.BACnetConstructedDataBACnetIPMode)
 	require.True(t, ok, "expected the typed BACnet_IP_Mode case, got %T", values)
-	pv := constructedDataToPlcValue(values)
+	pv, err := constructedDataToPlcValue(values)
+	require.NoError(t, err)
 	require.True(t, pv.IsUint32(), "got %T", pv)
 	assert.EqualValues(t, 0, pv.GetUint32())
 }
@@ -215,7 +217,8 @@ func TestParseReadPropertyAck_EventTransitionBitsAreTyped(t *testing.T) {
 			assert.True(t, bits.GetToOffnormal())
 			assert.False(t, bits.GetToFault())
 			assert.True(t, bits.GetToNormal())
-			pv := constructedDataToPlcValue(values)
+			pv, err := constructedDataToPlcValue(values)
+			require.NoError(t, err)
 			assert.Equal(t, []byte{0xA0}, pv.GetRaw())
 		})
 	}
@@ -249,6 +252,100 @@ func TestParseReadPropertyAck_MultiStateInterfaceValueIsUnsigned(t *testing.T) {
 			assert.True(t, isNull, "a Null Interface_Value stays Null, got %T", typed.GetActualValue())
 		})
 	}
+}
+
+// statusFlagsWidths are Status_Flags values as BIT STRING application tags, by the
+// number of flags they carry. Only four is a BACnetStatusFlags.
+var statusFlagsWidths = []struct {
+	name  string
+	value []byte
+}{
+	{"no flags", []byte{0x81, 0x00}},
+	{"three flags", []byte{0x82, 0x05, 0x00}},
+	{"five flags", []byte{0x82, 0x03, 0x00}},
+	{"eight flags", []byte{0x82, 0x00, 0x00}},
+	{"twelve flags", []byte{0x83, 0x04, 0x00, 0x00}},
+}
+
+// readRequestForAddresses builds a PlcReadRequest from tag name and address pairs.
+func readRequestForAddresses(t *testing.T, nameAndAddress ...string) apiModel.PlcReadRequest {
+	t.Helper()
+	tags := map[string]apiModel.PlcTag{}
+	var names []string
+	for i := 0; i+1 < len(nameAndAddress); i += 2 {
+		tag, err := NewTagHandler().ParseTag(nameAndAddress[i+1])
+		require.NoError(t, err)
+		tags[nameAndAddress[i]] = tag
+		names = append(names, nameAndAddress[i])
+	}
+	return spiModel.NewDefaultPlcReadRequest(tags, names, nil, nil)
+}
+
+// parseAckApdu parses a device frame like the message codec does and returns its APDU.
+func parseAckApdu(t *testing.T, frame []byte) model.APDU {
+	t.Helper()
+	bvlc, err := model.BVLCParse[model.BVLC](t.Context(), frame)
+	require.NoError(t, err)
+	return bvlc.(interface{ GetNpdu() model.NPDU }).GetNpdu().GetApdu()
+}
+
+// readPropertyMultipleStatusFlagsFrame answers a ReadPropertyMultiple for
+// ANALOG_INPUT,1 Status_Flags and Present_Value with the given Status_Flags value
+// and a Present_Value of 12.5.
+func readPropertyMultipleStatusFlagsFrame(statusFlags []byte) []byte {
+	apdu := []byte{0x30, 1, 0x0E, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x1E, 0x29, byte(model.BACnetPropertyIdentifier_STATUS_FLAGS), 0x4E}
+	apdu = append(apdu, statusFlags...)
+	apdu = append(apdu, 0x4F, 0x1F, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x1E, 0x29, byte(model.BACnetPropertyIdentifier_PRESENT_VALUE), 0x4E, 0x44, 0x41, 0x48, 0x00, 0x00, 0x4F, 0x1F)
+	frame := append([]byte{0x81, 0x0A, 0, 0, 0x01, 0x00}, apdu...)
+	frame[2], frame[3] = byte(len(frame)>>8), byte(len(frame))
+	return frame
+}
+
+// BACnetStatusFlags is four flags: in-alarm, fault, overridden and out-of-service. The
+// model reads a flag the value leaves out as false, so a short value reported fault and
+// out-of-service as clear, and a value of any other width was decoded as if it were
+// Status_Flags.
+func TestParseReadPropertyAck_StatusFlagsWithoutFourFlagsIsInvalid(t *testing.T) {
+	request := readRequestForAddresses(t, "flags", "ANALOG_INPUT,1/STATUS_FLAGS")
+	for _, tc := range statusFlagsWidths {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := readPropertyAckFrame(1, model.BACnetObjectType_ANALOG_INPUT, 1, model.BACnetPropertyIdentifier_STATUS_FLAGS, tc.value...)
+			resp, err := newTestReader(t).ToPlc4xReadResponse(parseAckApdu(t, frame), request)
+			require.NoError(t, err)
+			assert.Equal(t, apiModel.PlcResponseCode_INVALID_DATA, resp.GetResponseCode("flags"), "decoded as a %s", resp.GetValue("flags").GetPlcValueType())
+		})
+	}
+
+	t.Run("four flags", func(t *testing.T) {
+		// fault and out-of-service set
+		frame := readPropertyAckFrame(1, model.BACnetObjectType_ANALOG_INPUT, 1, model.BACnetPropertyIdentifier_STATUS_FLAGS, 0x82, 0x04, 0x50)
+		resp, err := newTestReader(t).ToPlc4xReadResponse(parseAckApdu(t, frame), request)
+		require.NoError(t, err)
+		require.Equal(t, apiModel.PlcResponseCode_OK, resp.GetResponseCode("flags"))
+		assert.Equal(t, []byte{0x50}, resp.GetValue("flags").GetRaw())
+	})
+}
+
+// In a ReadPropertyMultiple ack, a Status_Flags value of the wrong width fails its own
+// tag and leaves the others readable.
+func TestParseReadPropertyMultipleAck_StatusFlagsWithoutFourFlagsIsInvalid(t *testing.T) {
+	request := readRequestForAddresses(t, "flags", "ANALOG_INPUT,1/STATUS_FLAGS", "pv", "ANALOG_INPUT,1/PRESENT_VALUE")
+	for _, tc := range statusFlagsWidths {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := newTestReader(t).ToPlc4xReadResponse(parseAckApdu(t, readPropertyMultipleStatusFlagsFrame(tc.value)), request)
+			require.NoError(t, err)
+			assert.Equal(t, apiModel.PlcResponseCode_INVALID_DATA, resp.GetResponseCode("flags"), "decoded as a %s", resp.GetValue("flags").GetPlcValueType())
+			require.Equal(t, apiModel.PlcResponseCode_OK, resp.GetResponseCode("pv"))
+			assert.InDelta(t, 12.5, resp.GetValue("pv").GetFloat32(), 0.001)
+		})
+	}
+
+	t.Run("four flags", func(t *testing.T) {
+		resp, err := newTestReader(t).ToPlc4xReadResponse(parseAckApdu(t, readPropertyMultipleStatusFlagsFrame([]byte{0x82, 0x04, 0x50})), request)
+		require.NoError(t, err)
+		require.Equal(t, apiModel.PlcResponseCode_OK, resp.GetResponseCode("flags"))
+		assert.Equal(t, []byte{0x50}, resp.GetValue("flags").GetRaw())
+	})
 }
 
 // rawReplyDevice answers each confirmed ReadProperty with reply(property, invokeId).
@@ -331,4 +428,32 @@ func TestNativeBacnetRead_EnumReplyKeepsConnectionUsable(t *testing.T) {
 	require.True(t, ok, "the next read on the same connection failed")
 	assert.Equal(t, apiModel.PlcResponseCode_OK, code)
 	assert.InDelta(t, 23.5, val, 0.001)
+}
+
+// Read through the public API, a Status_Flags value with five flags fails its tag.
+func TestNativeBacnetRead_StatusFlagsWithFiveFlagsIsInvalid(t *testing.T) {
+	log := testutils.ProduceTestingLogger(t)
+	device := startRawReplyDevice(t, func(property model.BACnetPropertyIdentifier, invokeId uint8) []byte {
+		return readPropertyAckFrame(invokeId, model.BACnetObjectType_ANALOG_INPUT, 1, property, 0x82, 0x03, 0x00)
+	})
+
+	dm := plc4go.NewPlcDriverManager(options.WithCustomLogger(log))
+	dm.RegisterDriver(NewDriver(options.WithCustomLogger(log)))
+	apiTransports.RegisterUdpTransport(dm)
+	connStr := fmt.Sprintf("bacnet-ip:udp://127.0.0.1:%d?local-port=0&ApduTimeoutMs=2000", device.conn.LocalAddr().(*net.UDPAddr).Port)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	conn, err := dm.GetConnection(ctx, connStr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	rr, err := conn.ReadRequestBuilder().AddTagAddress("flags", "ANALOG_INPUT,1/STATUS_FLAGS").Build()
+	require.NoError(t, err)
+	select {
+	case <-ctx.Done():
+		t.Fatal("read timed out")
+	case res := <-rr.Execute(ctx):
+		require.NoError(t, res.GetErr())
+		assert.Equal(t, apiModel.PlcResponseCode_INVALID_DATA, res.GetResponse().GetResponseCode("flags"), "decoded as a %s", res.GetResponse().GetValue("flags").GetPlcValueType())
+	}
 }

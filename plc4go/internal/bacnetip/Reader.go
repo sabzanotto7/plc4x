@@ -349,8 +349,7 @@ func (m *Reader) decodeServiceAck(serviceAckMsg readWriteModel.BACnetServiceAck,
 		if len(tagNames) == 0 {
 			return nil, errors.New("ReadProperty response without a corresponding requested tag")
 		}
-		responseCodes[tagNames[0]] = apiModel.PlcResponseCode_OK
-		plcValues[tagNames[0]] = constructedDataToPlcValue(serviceAck.GetValues())
+		responseCodes[tagNames[0]], plcValues[tagNames[0]] = m.decodePropertyValue(tagNames[0], serviceAck.GetValues())
 		// Any extra requested tags (shouldn't happen with single ReadProperty,
 		// but be defensive) get NOT_FOUND.
 		for _, n := range tagNames[1:] {
@@ -373,7 +372,7 @@ func (m *Reader) decodeServiceAck(serviceAckMsg readWriteModel.BACnetServiceAck,
 			// in the access spec produces one read result. We collapse to a
 			// single value if there's just one, otherwise wrap as PlcList.
 			results := list.GetListOfReadAccessProperty()
-			code, value := readResultsToPlcValue(results)
+			code, value := m.readResultsToPlcValue(tagName, results)
 			responseCodes[tagName] = code
 			plcValues[tagName] = value
 		}
@@ -388,7 +387,7 @@ func (m *Reader) decodeServiceAck(serviceAckMsg readWriteModel.BACnetServiceAck,
 // readResultsToPlcValue collapses a ReadPropertyMultiple result list to a
 // (responseCode, value) pair. Errors in any one element propagate to the whole
 // tag — BACnet doesn't promise atomicity but we fail closed for clarity.
-func readResultsToPlcValue(results []readWriteModel.BACnetReadAccessProperty) (apiModel.PlcResponseCode, values.PlcValue) {
+func (m *Reader) readResultsToPlcValue(tagName string, results []readWriteModel.BACnetReadAccessProperty) (apiModel.PlcResponseCode, values.PlcValue) {
 	if len(results) == 0 {
 		return apiModel.PlcResponseCode_NOT_FOUND, spiValues.NewPlcNULL()
 	}
@@ -403,12 +402,27 @@ func readResultsToPlcValue(results []readWriteModel.BACnetReadAccessProperty) (a
 			code := bacnetErrorEnclosedToResponseCode(e)
 			return code, spiValues.NewPlcNULL()
 		}
-		collected = append(collected, constructedDataToPlcValue(rr.GetPropertyValue()))
+		code, value := m.decodePropertyValue(tagName, rr.GetPropertyValue())
+		if code != apiModel.PlcResponseCode_OK {
+			return code, value
+		}
+		collected = append(collected, value)
 	}
 	if len(collected) == 1 {
 		return apiModel.PlcResponseCode_OK, collected[0]
 	}
 	return apiModel.PlcResponseCode_OK, spiValues.NewPlcList(collected)
+}
+
+// decodePropertyValue decodes the value read for one tag. A value that breaks its
+// type's encoding fails only that tag, as INVALID_DATA.
+func (m *Reader) decodePropertyValue(tagName string, data readWriteModel.BACnetConstructedData) (apiModel.PlcResponseCode, values.PlcValue) {
+	value, err := constructedDataToPlcValue(data)
+	if err != nil {
+		m.log.Warn().Err(err).Str("tagName", tagName).Msg("invalid property value")
+		return apiModel.PlcResponseCode_INVALID_DATA, spiValues.NewPlcNULL()
+	}
+	return apiModel.PlcResponseCode_OK, value
 }
 
 // mapErrorAPDU translates an APDUError into the appropriate plc4go response code

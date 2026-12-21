@@ -392,6 +392,7 @@ func objectIdentifierType(id readWriteModel.BACnetContextTagObjectIdentifier) ui
 // against this handle.
 func (m *Subscriber) dispatchNotification(handle *SubscriptionHandle, listOfValues readWriteModel.BACnetPropertyValues) {
 	values := map[string]apiValues.PlcValue{}
+	code := apiModel.PlcResponseCode_OK
 	propertyValues := listOfValues.GetData()
 	if len(propertyValues) == 0 {
 		values[handle.tagName] = spiValues.NewPlcNULL()
@@ -417,12 +418,17 @@ func (m *Subscriber) dispatchNotification(handle *SubscriptionHandle, listOfValu
 		case element.GetApplicationTag() != nil:
 			values[handle.tagName] = appTagToPlcValue(element.GetApplicationTag())
 		case element.GetConstructedData() != nil:
-			values[handle.tagName] = constructedDataToPlcValue(element.GetConstructedData())
+			value, err := constructedDataToPlcValue(element.GetConstructedData())
+			if err != nil {
+				m.log.Warn().Err(err).Str("tagName", handle.tagName).Msg("invalid COV notification value")
+				code, value = apiModel.PlcResponseCode_INVALID_DATA, spiValues.NewPlcNULL()
+			}
+			values[handle.tagName] = value
 		default:
 			values[handle.tagName] = spiValues.NewPlcNULL()
 		}
 	}
-	codes := map[string]apiModel.PlcResponseCode{handle.tagName: apiModel.PlcResponseCode_OK}
+	codes := map[string]apiModel.PlcResponseCode{handle.tagName: code}
 	tags := map[string]apiModel.PlcTag{handle.tagName: handle.tag.(apiModel.PlcTag)}
 	types := map[string]apiModel.PlcSubscriptionType{handle.tagName: handle.subscriptionType}
 	intervals := map[string]time.Duration{handle.tagName: handle.interval}

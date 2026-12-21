@@ -372,13 +372,15 @@ func TestBitsToBytes(t *testing.T) {
 }
 
 func TestConstructedDataToPlcValue_NilGivesNull(t *testing.T) {
-	v := constructedDataToPlcValue(nil)
+	v, err := constructedDataToPlcValue(nil)
+	require.NoError(t, err)
 	assert.Equal(t, apiValues.NULL, v.GetPlcValueType())
 }
 
 func TestConstructedDataToPlcValue_UnspecifiedSingle(t *testing.T) {
 	cd := constructedDataFromTag(readWriteModel.CreateBACnetApplicationTagReal(1.5))
-	v := constructedDataToPlcValue(cd)
+	v, err := constructedDataToPlcValue(cd)
+	require.NoError(t, err)
 	assert.InDelta(t, 1.5, v.GetFloat32(), 1e-6)
 }
 

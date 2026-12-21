@@ -27,8 +27,13 @@ import (
 
 	apiValues "github.com/apache/plc4x/plc4go/pkg/api/values"
 	"github.com/apache/plc4x/plc4go/protocols/bacnetip/readwrite/model"
+	"github.com/apache/plc4x/plc4go/spi/errors"
 	spiValues "github.com/apache/plc4x/plc4go/spi/values"
 )
+
+// statusFlagCount is the number of flags in a BACnetStatusFlags: in-alarm, fault,
+// overridden and out-of-service.
+const statusFlagCount = 4
 
 // appTagToPlcValue maps a BACnet ApplicationTag (the wire-level primitive
 // representation) onto a plc4go PlcValue. A nil tag yields PlcNULL.
@@ -105,38 +110,48 @@ func appTagToPlcValue(tag model.BACnetApplicationTag) apiValues.PlcValue {
 //     return value is either a BACnetApplicationTag* (directly decodable) or a
 //     more complex composite (DateTime, ObjectReference, ...) for which we
 //     surface a string representation until per-type mappings are added.
-func constructedDataToPlcValue(data model.BACnetConstructedData) apiValues.PlcValue {
+//
+// It fails a value that does not have the shape its type defines, such as a
+// Status_Flags without exactly four flags.
+func constructedDataToPlcValue(data model.BACnetConstructedData) (apiValues.PlcValue, error) {
 	if data == nil {
-		return spiValues.NewPlcNULL()
+		return spiValues.NewPlcNULL(), nil
 	}
 	if u, ok := data.(model.BACnetConstructedDataUnspecified); ok {
-		return elementsToPlcValue(u.GetData())
+		return elementsToPlcValue(u.GetData()), nil
 	}
 	// Array-valued properties (OBJECT_LIST, PRIORITY_ARRAY, STATE_TEXT, ...) have
 	// no single GetActualValue; decode them to a PlcList (or, for an array-index-0
 	// read, the element count) before falling through to the scalar path.
-	if pv, ok := arrayConstructedDataToPlcValue(data); ok {
-		return pv
+	if pv, ok, err := arrayConstructedDataToPlcValue(data); ok || err != nil {
+		return pv, err
 	}
 	if v, ok := callGetActualValue(data); ok {
 		if tag, ok := v.(model.BACnetApplicationTag); ok {
-			return appTagToPlcValue(tag)
+			return appTagToPlcValue(tag), nil
+		}
+		// The model reads a flag the value leaves out as false, so a short
+		// Status_Flags would report fault and out-of-service as clear.
+		if flags, ok := v.(model.BACnetStatusFlagsTagged); ok && flags.GetPayload() != nil {
+			if n := len(flags.GetPayload().GetData()); n != statusFlagCount {
+				return nil, errors.Errorf("Status_Flags carries %d flags, not %d", n, statusFlagCount)
+			}
 		}
 		// Tagged bit strings (PROTOCOL_SERVICES_SUPPORTED, STATUS_FLAGS,
 		// LIMIT_ENABLE, OBJECT_TYPES_SUPPORTED, ...) carry a bit-string payload
 		// rather than a single scalar; surface the packed bytes (MSB-first), the
 		// same representation used for a BitString application tag.
 		if pv, ok := taggedBitStringToPlcValue(v); ok {
-			return pv
+			return pv, nil
 		}
 		if pv, ok := taggedEnumToPlcValue(v); ok {
-			return pv
+			return pv, nil
 		}
 		// Composite types: stringify until we add typed mappings (DateTime,
 		// ObjectReference, BACnetTimeStamp, ...).
-		return spiValues.NewPlcSTRING(fmt.Sprintf("%v", v))
+		return spiValues.NewPlcSTRING(fmt.Sprintf("%v", v)), nil
 	}
-	return spiValues.NewPlcSTRING(fmt.Sprintf("%T:%v", data, data))
+	return spiValues.NewPlcSTRING(fmt.Sprintf("%T:%v", data, data)), nil
 }
 
 // arrayConstructedDataToPlcValue handles array-valued constructed data such as
@@ -146,20 +161,20 @@ func constructedDataToPlcValue(data model.BACnetConstructedData) apiValues.PlcVa
 // yields a PlcList of the decoded elements; an array-index-0 read yields the
 // count as an unsigned PlcValue. Returns ok=false for non-array constructed
 // data (no NumberOfDataElements accessor), so the caller falls through to the
-// scalar GetActualValue path.
-func arrayConstructedDataToPlcValue(data model.BACnetConstructedData) (apiValues.PlcValue, bool) {
+// scalar GetActualValue path. An element that fails to decode fails the array.
+func arrayConstructedDataToPlcValue(data model.BACnetConstructedData) (apiValues.PlcValue, bool, error) {
 	rv := reflect.ValueOf(data)
 	if !rv.IsValid() {
-		return nil, false
+		return nil, false, nil
 	}
 	countMethod := rv.MethodByName("GetNumberOfDataElements")
 	if !countMethod.IsValid() || countMethod.Type().NumIn() != 0 || countMethod.Type().NumOut() != 1 {
-		return nil, false // not an array-valued constructed data
+		return nil, false, nil // not an array-valued constructed data
 	}
 	// Array-index-0 read: only the element count is present.
 	if out := countMethod.Call(nil)[0]; out.IsValid() && !out.IsNil() {
 		if tag, ok := out.Interface().(model.BACnetApplicationTag); ok {
-			return appTagToPlcValue(tag), true
+			return appTagToPlcValue(tag), true, nil
 		}
 	}
 	// Whole-array read: find the element slice accessor and decode each entry.
@@ -180,14 +195,18 @@ func arrayConstructedDataToPlcValue(data model.BACnetConstructedData) (apiValues
 			case model.BACnetApplicationTag:
 				elems = append(elems, appTagToPlcValue(el))
 			case model.BACnetConstructedData:
-				elems = append(elems, constructedDataToPlcValue(el))
+				elem, err := constructedDataToPlcValue(el)
+				if err != nil {
+					return nil, true, errors.Wrapf(err, "element %d", j+1)
+				}
+				elems = append(elems, elem)
 			default:
 				elems = append(elems, spiValues.NewPlcSTRING(fmt.Sprintf("%v", el)))
 			}
 		}
-		return spiValues.NewPlcList(elems), true
+		return spiValues.NewPlcList(elems), true, nil
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 // taggedBitStringToPlcValue handles BACnet *Tagged bit-string wrappers

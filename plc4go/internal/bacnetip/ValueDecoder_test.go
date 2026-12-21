@@ -185,7 +185,8 @@ func TestConstructedDataToPlcValue_ObjectList_WholeArray(t *testing.T) {
 		readWriteModel.CreateBACnetClosingTag(1),
 		nil, objs)
 
-	got := constructedDataToPlcValue(data)
+	got, err := constructedDataToPlcValue(data)
+	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.True(t, got.IsList(), "OBJECT_LIST should decode to a PlcList, got %T", got)
 	list := got.GetList()
@@ -206,7 +207,8 @@ func TestConstructedDataToPlcValue_ObjectList_Count(t *testing.T) {
 		readWriteModel.CreateBACnetClosingTag(1),
 		count, nil)
 
-	got := constructedDataToPlcValue(data)
+	got, err := constructedDataToPlcValue(data)
+	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.True(t, got.IsUint32(), "OBJECT_LIST[0] count should be numeric, got %T", got)
 	assert.Equal(t, uint32(5), got.GetUint32())

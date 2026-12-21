@@ -344,3 +344,34 @@ func TestHandleCOVNotification_MatchesTheMonitoredObject(t *testing.T) {
 		})
 	}
 }
+
+// A COV notification whose Status_Flags value carries five flags reports that tag as
+// invalid rather than as a decoded value.
+func TestDispatchNotification_StatusFlagsWithoutFourFlagsIsInvalid(t *testing.T) {
+	s := newTestSubscriber(t)
+	s.log = zerolog.Nop()
+
+	objType := readWriteModel.BACnetObjectType_ANALOG_INPUT
+	tag := &plcTag{ObjectId: objectId{ObjectIdType: &objType, ObjectIdInstance: 1}}
+	handle := NewSubscriptionHandle(s, "flags", tag, apiModel.SubscriptionChangeOfState, 0)
+	handle.subscriberProcessId = 7
+	s.storeHandle(handle)
+
+	capture := &captureConsumer{}
+	reg := spiModel.NewDefaultPlcConsumerRegistration(s, capture.consume, handle.DefaultPlcSubscriptionHandle)
+	s.consumers[reg.(*spiModel.DefaultPlcConsumerRegistration)] = capture.consume
+
+	statusFlags, err := parseReadPropertyAckValues(t, readPropertyAckFrame(1, objType, 1, readWriteModel.BACnetPropertyIdentifier_STATUS_FLAGS, 0x82, 0x03, 0x00))
+	require.NoError(t, err)
+	element := readWriteModel.NewBACnetConstructedDataElement(readWriteModel.CreateBACnetTagHeaderBalanced(true, 2, 0), nil, nil, statusFlags)
+	propertyId := readWriteModel.CreateBACnetPropertyIdentifierTagged(0, uint32(readWriteModel.BACnetPropertyIdentifier_STATUS_FLAGS))
+	values := readWriteModel.NewBACnetPropertyValues(
+		readWriteModel.CreateBACnetOpeningTag(4),
+		[]readWriteModel.BACnetPropertyValue{readWriteModel.NewBACnetPropertyValue(propertyId, nil, element, nil)},
+		readWriteModel.CreateBACnetClosingTag(4),
+	)
+	s.dispatchNotification(handle, values)
+
+	require.Len(t, capture.events, 1)
+	assert.Equal(t, apiModel.PlcResponseCode_INVALID_DATA, capture.events[0].GetResponseCode("flags"), "decoded as a %s", capture.events[0].GetValue("flags").GetPlcValueType())
+}
